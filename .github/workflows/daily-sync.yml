@@ -1,0 +1,88 @@
+name: Daily ETF Sync & Deploy Pages
+
+on:
+  schedule:
+    # 台股盤後：週一至週五 18:00 (TST) = 10:00 (UTC)
+    - cron: "0 10 * * 1-5"
+    # 美股盤後：週二至週六 08:00 (TST) = 00:00 (UTC)
+    - cron: "0 0 * * 2-6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "etf-daily-sync"
+  cancel-in-progress: false
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Sync all TW market metrics (~366 ETFs) and tracked holdings
+        run: |
+          python -m backend.cli sync-tw-market || true
+          python -m backend.cli sync --market ALL || true
+          python -m backend.cli status
+
+      - name: Export static JSON bundle for GitHub Pages
+        run: |
+          python -m backend.cli export-static --out frontend/public/static-data --max-snapshots 30
+
+      - name: Commit accumulated SQLite history back to repository
+        run: |
+          if [ -f data/etf_analyzer.db ]; then
+            SIZE_MB=$(du -m data/etf_analyzer.db | cut -f1)
+            echo "Database size: ${SIZE_MB} MB"
+            if [ "$SIZE_MB" -lt 90 ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add data/etf_analyzer.db
+              git diff --staged --quiet || git commit -m "chore: daily ETF holdings snapshot $(date -u +%Y-%m-%d)"
+              git push || true
+            fi
+          fi
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build static dashboard for GitHub Pages
+        working-directory: frontend
+        env:
+          VITE_STATIC_MODE: "true"
+          VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,201 @@
+import type {
+  AlertEvent,
+  AlertRule,
+  AumAttributionResponse,
+  EtfDiffResponse,
+  EtfItem,
+  PortfolioItemInput,
+  SyncStatus,
+} from '../types'
+import {
+  computeStaticAumAttribution,
+  computeStaticBreakdown,
+  computeStaticDiff,
+  computeStaticOverlap,
+  computeStaticPortfolioLookthrough,
+  computeStaticReverseLookup,
+  downloadDiffAsCsv,
+  getManifest,
+  getStaticBundle,
+  getStaticEtfs,
+} from './staticEngine'
+
+export const IS_STATIC_MODE = import.meta.env.VITE_STATIC_MODE === 'true'
+const STATIC_BASE = `${import.meta.env.BASE_URL || '/'}static-data/`
+
+async function req<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    ...options,
+  })
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const data = await res.json()
+      detail = data.detail || data.message || detail
+    } catch {
+      // ignore
+    }
+    throw new Error(detail)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  getEtfs: async (params?: { market?: string; asset_class?: string; tracked_only?: boolean }) => {
+    if (IS_STATIC_MODE) {
+      const list = await getStaticEtfs(params?.tracked_only ?? true)
+      return list.filter((e) => {
+        if (params?.market && params.market !== 'ALL' && e.market !== params.market) return false
+        if (params?.asset_class && params.asset_class !== 'ALL' && e.asset_class !== params.asset_class) return false
+        return true
+      })
+    }
+    const sp = new URLSearchParams()
+    if (params?.market && params.market !== 'ALL') sp.set('market', params.market)
+    if (params?.asset_class && params.asset_class !== 'ALL') sp.set('asset_class', params.asset_class)
+    if (params?.tracked_only === false) sp.set('tracked_only', 'false')
+    const qs = sp.toString()
+    return req<EtfItem[]>(`/api/etfs${qs ? `?${qs}` : ''}`)
+  },
+  createEtf: (payload: Record<string, any>) => req<EtfItem>('/api/etfs', { method: 'POST', body: JSON.stringify(payload) }),
+  updateEtf: (id: number, payload: Record<string, any>) => req<EtfItem>(`/api/etfs/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteEtf: (id: number) => req<{ deleted: boolean }>(`/api/etfs/${id}`, { method: 'DELETE' }),
+  importFile: (etfId: number, file: File, asOfDate?: string) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (asOfDate) fd.append('as_of_date', asOfDate)
+    return req<any>(`/api/etfs/${etfId}/import`, { method: 'POST', body: fd })
+  },
+
+  runSync: (payload: { market?: 'ALL' | 'TW' | 'US'; etf_ids?: number[]; include_market_data?: boolean; background?: boolean }) =>
+    req<any>('/api/sync/run', { method: 'POST', body: JSON.stringify({ background: true, include_market_data: true, ...payload }) }),
+  syncTwMarketCatalog: () => req<any>('/api/sync/tw-market-catalog', { method: 'POST' }),
+  backfillEtf: (etfId: number, periods = 3) =>
+    req<any>(`/api/sync/backfill/${etfId}`, { method: 'POST', body: JSON.stringify({ periods }) }),
+  getSyncStatus: async (): Promise<SyncStatus> => {
+    if (IS_STATIC_MODE) {
+      return { running: false, started_at: null, finished_at: null, current_symbol: null, completed: 0, total: 0, results: [], last_error: null }
+    }
+    return req<SyncStatus>('/api/sync/status')
+  },
+  getSyncLogs: async (limit = 100) => (IS_STATIC_MODE ? [] : req<any[]>(`/api/sync/logs?limit=${limit}`)),
+
+  getDiff: (etfId: number, params?: { from_date?: string; to_date?: string; exclude_cash?: boolean }): Promise<EtfDiffResponse> => {
+    if (IS_STATIC_MODE) return computeStaticDiff(etfId, params?.from_date, params?.to_date, params?.exclude_cash)
+    const sp = new URLSearchParams()
+    if (params?.from_date) sp.set('from_date', params.from_date)
+    if (params?.to_date) sp.set('to_date', params.to_date)
+    if (params?.exclude_cash) sp.set('exclude_cash', 'true')
+    const qs = sp.toString()
+    return req<EtfDiffResponse>(`/api/analysis/etf/${etfId}/diff${qs ? `?${qs}` : ''}`)
+  },
+  getAumAttribution: (etfId: number, params?: { from_date?: string; to_date?: string }): Promise<AumAttributionResponse> => {
+    if (IS_STATIC_MODE) return computeStaticAumAttribution(etfId, params?.from_date, params?.to_date)
+    const sp = new URLSearchParams()
+    if (params?.from_date) sp.set('from_date', params.from_date)
+    if (params?.to_date) sp.set('to_date', params.to_date)
+    const qs = sp.toString()
+    return req<AumAttributionResponse>(`/api/analysis/etf/${etfId}/aum-attribution${qs ? `?${qs}` : ''}`)
+  },
+  getAumLeaderboard: async (market = 'ALL', lookbackDays = 30) => {
+    if (IS_STATIC_MODE) {
+      const r = await fetch(`${STATIC_BASE}aum_leaderboard.json`)
+      return r.json()
+    }
+    return req<any>(`/api/analysis/aum-leaderboard?market=${market}&lookback_days=${lookbackDays}`)
+  },
+  getHoldingHistory: async (etfId: number, constituentKey: string) => {
+    if (IS_STATIC_MODE) {
+      const b = await getStaticBundle(etfId)
+      const series = [...b.snapshots].reverse().map((s) => {
+        const hit = (b.holdings_by_date[s.as_of_date] || []).find((h) => h.constituent_key === constituentKey)
+        return hit ? { as_of_date: s.as_of_date, weight_pct: Number(hit.weight_pct), qty: hit.holding_type === 'BOND' ? hit.par_value : hit.shares } : null
+      }).filter(Boolean)
+      return { etf_id: etfId, constituent_key: constituentKey, series }
+    }
+    return req<any>(`/api/analysis/etf/${etfId}/history?constituent_key=${encodeURIComponent(constituentKey)}`)
+  },
+  getBreakdown: (etfId: number, asOfDate?: string, compareDate?: string) => {
+    if (IS_STATIC_MODE) return computeStaticBreakdown(etfId, asOfDate, compareDate)
+    const sp = new URLSearchParams()
+    if (asOfDate) sp.set('as_of_date', asOfDate)
+    if (compareDate) sp.set('compare_date', compareDate)
+    const qs = sp.toString()
+    return req<any>(`/api/analysis/etf/${etfId}/breakdown${qs ? `?${qs}` : ''}`)
+  },
+  getOverlap: (etfIds: number[], excludeCash = true) =>
+    IS_STATIC_MODE
+      ? computeStaticOverlap(etfIds, excludeCash)
+      : req<any>('/api/analysis/overlap', { method: 'POST', body: JSON.stringify({ etf_ids: etfIds, exclude_cash: excludeCash }) }),
+  reverseLookup: (q: string) =>
+    IS_STATIC_MODE ? computeStaticReverseLookup(q) : req<any>(`/api/analysis/reverse-lookup?q=${encodeURIComponent(q)}`),
+  getResonance: async (market = 'ALL', lookbackDays = 14) => {
+    if (IS_STATIC_MODE) {
+      const r = await fetch(`${STATIC_BASE}resonance.json`)
+      return r.json()
+    }
+    return req<any>(`/api/analysis/resonance?market=${market}&lookback_days=${lookbackDays}`)
+  },
+
+  getPortfolio: async () => (IS_STATIC_MODE ? [] : req<any[]>('/api/portfolio')),
+  savePortfolio: (items: PortfolioItemInput[]) =>
+    req<any>('/api/portfolio', { method: 'PUT', body: JSON.stringify({ portfolio_name: 'default', items }) }),
+  runLookthrough: (items: PortfolioItemInput[], displayCurrency: 'TWD' | 'USD' = 'TWD', excludeCash = false) =>
+    IS_STATIC_MODE
+      ? computeStaticPortfolioLookthrough(items, displayCurrency, excludeCash)
+      : req<any>('/api/portfolio/lookthrough', {
+          method: 'POST',
+          body: JSON.stringify({ items, display_currency: displayCurrency, exclude_cash: excludeCash }),
+        }),
+
+  getAlertRules: async (): Promise<AlertRule[]> => (IS_STATIC_MODE ? [] : req<AlertRule[]>('/api/alerts/rules')),
+  createAlertRule: (payload: Record<string, any>) => req<AlertRule>('/api/alerts/rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAlertRule: (id: number, payload: Record<string, any>) => req<AlertRule>(`/api/alerts/rules/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteAlertRule: (id: number) => req<any>(`/api/alerts/rules/${id}`, { method: 'DELETE' }),
+  getAlertEvents: async (unreadOnly = false): Promise<{ unread_count: number; events: AlertEvent[] }> => {
+    if (IS_STATIC_MODE) {
+      const r = await fetch(`${STATIC_BASE}alerts.json`)
+      return r.json()
+    }
+    return req<{ unread_count: number; events: AlertEvent[] }>(`/api/alerts/events?unread_only=${unreadOnly}`)
+  },
+  markAlertRead: (id: number) => req<any>(`/api/alerts/events/${id}/read`, { method: 'POST' }),
+  markAllAlertsRead: () => req<any>('/api/alerts/events/read-all', { method: 'POST' }),
+
+  getSettings: async () =>
+    IS_STATIC_MODE
+      ? { settings: {}, configured_keys: {} }
+      : req<{ settings: Record<string, string>; configured_keys: Record<string, boolean> }>('/api/settings'),
+  saveSettings: (settings: Record<string, string>) => req<any>('/api/settings', { method: 'PUT', body: JSON.stringify({ settings }) }),
+  getFx: async () => {
+    if (IS_STATIC_MODE) {
+      const m = await getManifest()
+      return m.fx
+    }
+    return req<{ pair: string; rate: number; rate_date: string; source: string }>('/api/market/fx')
+  },
+
+  etfExportUrl: (etfId: number, format: 'csv' | 'xlsx', fromDate?: string, toDate?: string) => {
+    const sp = new URLSearchParams({ format })
+    if (fromDate) sp.set('from_date', fromDate)
+    if (toDate) sp.set('to_date', toDate)
+    return `/api/export/etf/${etfId}?${sp.toString()}`
+  },
+  exportDiffCsvClient: (diff: EtfDiffResponse) => downloadDiffAsCsv(diff),
+  downloadPortfolioXlsx: async (items: PortfolioItemInput[], displayCurrency: 'TWD' | 'USD', excludeCash: boolean) => {
+    const res = await fetch('/api/export/portfolio', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items, display_currency: displayCurrency, exclude_cash: excludeCash }),
+    })
+    if (!res.ok) throw new Error('匯出失敗')
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'portfolio_lookthrough.xlsx'
+    a.click()
+    URL.revokeObjectURL(url)
+  },
+}
