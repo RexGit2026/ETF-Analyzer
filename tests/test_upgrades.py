@@ -191,3 +191,28 @@ def test_tw_ticker_resolution_and_repair(tmp_path: Path, monkeypatch):
         assert rev["total"] == 2
 
 
+def test_watchlists_service_and_futures_flag(tmp_path: Path):
+    from backend.routers.etfs import _is_futures_or_leveraged
+    from backend.services.watchlist_service import load_watchlists, reset_watchlists, save_watchlists
+
+    assert _is_futures_or_leveraged("00693U", "街口標普高盛黃豆ER") is True
+    assert _is_futures_or_leveraged("00706L", "期元大S&P日圓正2") is True
+    assert _is_futures_or_leveraged("00707R", "期元大S&P日圓反1") is True
+    assert _is_futures_or_leveraged("0050", "元大台灣50") is False
+    assert _is_futures_or_leveraged("00981A", "主動統一台股增長") is False
+
+    wl_file = tmp_path / "watchlists.json"
+    d0 = load_watchlists(wl_file)
+    assert len(d0["groups"]) == 5
+
+    custom = d0["groups"] + [{"id": "g_test", "name": "測試群組", "market": "MIX", "description": "desc", "is_preset": False, "items": [{"symbol": "0050", "market": "TW", "name": "元大台灣50", "category": "核心", "note": "長期"}]}]
+    saved = save_watchlists(custom, wl_file)
+    assert len(saved["groups"]) == 6
+    reloaded = load_watchlists(wl_file)
+    assert reloaded["groups"][-1]["items"][0]["note"] == "長期"
+
+    reset = reset_watchlists(wl_file)
+    assert len(reset["groups"]) == 5
+
+
+

@@ -13,6 +13,7 @@ from backend.services.analytics import (
     get_etf_snapshot_dates,
 )
 from backend.services.market_data import get_effective_fx_rate, get_latest_price_map
+from backend.services.watchlist_service import load_watchlists
 
 
 def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, db_path: Path | str | None = None) -> dict[str, Any]:
@@ -31,8 +32,9 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
         enriched = [_enrich_etf(conn, r) for r in rows]
         tracked_count = sum(1 for e in enriched if e.get("track_holdings"))
 
-        # Write enriched ETF catalog
+        # Write enriched ETF catalog & watchlists
         (target / "etfs.json").write_text(json.dumps(enriched, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        (target / "watchlists.json").write_text(json.dumps(load_watchlists(), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
         # Write leaderboard, resonance, alerts
         lb = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=30)

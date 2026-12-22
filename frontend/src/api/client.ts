@@ -6,6 +6,7 @@ import type {
   EtfItem,
   PortfolioItemInput,
   SyncStatus,
+  WatchlistGroup,
 } from '../types'
 import {
   computeStaticAumAttribution,
@@ -168,6 +169,42 @@ export const api = {
       ? { settings: {}, configured_keys: {} }
       : req<{ settings: Record<string, string>; configured_keys: Record<string, boolean> }>('/api/settings'),
   saveSettings: (settings: Record<string, string>) => req<any>('/api/settings', { method: 'PUT', body: JSON.stringify({ settings }) }),
+  getWatchlists: async (): Promise<{ version: number; updated_at: string; groups: WatchlistGroup[] }> => {
+    if (IS_STATIC_MODE) {
+      const saved = localStorage.getItem('etf_watchlists_v1')
+      if (saved) {
+        try {
+          return JSON.parse(saved)
+        } catch {
+          // fallback to static json
+        }
+      }
+      const r = await fetch(`${STATIC_BASE}watchlists.json`)
+      if (r.ok) return r.json()
+      return { version: 1, updated_at: '', groups: [] }
+    }
+    return req<{ version: number; updated_at: string; groups: WatchlistGroup[] }>('/api/watchlists')
+  },
+  saveWatchlists: async (groups: WatchlistGroup[]) => {
+    const payload = { version: 1, updated_at: new Date().toISOString(), groups }
+    localStorage.setItem('etf_watchlists_v1', JSON.stringify(payload))
+    if (IS_STATIC_MODE) return payload
+    return req<{ version: number; updated_at: string; groups: WatchlistGroup[] }>('/api/watchlists', {
+      method: 'PUT',
+      body: JSON.stringify({ groups }),
+    })
+  },
+  resetWatchlists: async () => {
+    localStorage.removeItem('etf_watchlists_v1')
+    if (IS_STATIC_MODE) {
+      const r = await fetch(`${STATIC_BASE}watchlists.json`)
+      if (r.ok) return r.json()
+      return { version: 1, updated_at: '', groups: [] }
+    }
+    return req<{ version: number; updated_at: string; groups: WatchlistGroup[] }>('/api/watchlists/reset', {
+      method: 'POST',
+    })
+  },
   getFx: async () => {
     if (IS_STATIC_MODE) {
       const m = await getManifest()

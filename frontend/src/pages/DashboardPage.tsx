@@ -1,12 +1,15 @@
-import React, { useEffect, useState } from 'react'
-import { Database, DownloadCloud, Eye, EyeOff, Plus, RefreshCw, Search, Trash2, Upload, TrendingUp, TrendingDown } from 'lucide-react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { ArrowDown, ArrowUp, ArrowUpDown, Database, DownloadCloud, Eye, EyeOff, FolderCog, Plus, RefreshCw, Search, Trash2, Upload, TrendingUp, TrendingDown } from 'lucide-react'
 import { api, IS_STATIC_MODE } from '../api/client'
 import { StatCard } from '../components/StatCard'
 import { AddEtfModal } from '../components/AddEtfModal'
 import { ImportCsvModal } from '../components/ImportCsvModal'
+import { WatchlistManagerModal } from '../components/WatchlistManagerModal'
 import { useTheme } from '../contexts/ThemeContext'
 import { formatCompactCurrency, formatCompactQty, formatPct } from '../utils/format'
-import type { AlertEvent, EtfItem, SyncStatus } from '../types'
+import type { AlertEvent, EtfItem, SyncStatus, WatchlistGroup } from '../types'
+
+type SortField = 'symbol' | 'latest_aum_native' | 'latest_nav' | 'latest_premium_discount_pct' | 'latest_daily_flow_native' | 'total_holdings' | 'latest_date'
 
 export function DashboardPage({
   etfs,
@@ -26,8 +29,12 @@ export function DashboardPage({
   const { deltaTextClass, upText, downText } = useTheme()
   const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>('ALL')
   const [classFilter, setClassFilter] = useState<'ALL' | 'EQUITY' | 'BOND'>('ALL')
-  const [showAllCatalog, setShowAllCatalog] = useState(false)
-  const [catalogEtfs, setCatalogEtfs] = useState<EtfItem[]>([])
+  const [hideFutures, setHideFutures] = useState(false)
+  const [groups, setGroups] = useState<WatchlistGroup[]>([])
+  const [activeGroupId, setActiveGroupId] = useState<string>('ALL')
+  const [managerOpen, setManagerOpen] = useState(false)
+  const [sortField, setSortField] = useState<SortField>('symbol')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [searchText, setSearchText] = useState('')
   const [addOpen, setAddOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -39,32 +46,87 @@ export function DashboardPage({
 
   const loadWidgets = async () => {
     try {
-      const [lb, ev] = await Promise.all([api.getAumLeaderboard('ALL', 30), api.getAlertEvents(false)])
+      const [lb, ev, wl] = await Promise.all([
+        api.getAumLeaderboard('ALL', 30),
+        api.getAlertEvents(false),
+        api.getWatchlists(),
+      ])
       setLeaderboard(lb)
       setEvents(ev.events.slice(0, 6))
+      setGroups(wl.groups || [])
     } catch {
       // ignore
     }
   }
 
-  const loadCatalog = async () => {
-    const all = await api.getEtfs({ tracked_only: false })
-    setCatalogEtfs(all)
-  }
-
   useEffect(() => {
     loadWidgets()
-    if (showAllCatalog) loadCatalog()
-  }, [etfs.length, syncStatus?.finished_at, showAllCatalog])
+  }, [etfs.length, syncStatus?.finished_at])
 
-  const sourceList = showAllCatalog ? catalogEtfs : etfs
+  const activeGroup = groups.find((g) => g.id === activeGroupId) || null
+  const groupNoteMap = useMemo(() => {
+    const m = new Map<string, string>()
+    if (activeGroup) {
+      for (const it of activeGroup.items) {
+        if (it.note) m.set(it.symbol.toUpperCase(), it.note)
+      }
+    }
+    return m
+  }, [activeGroup])
+
+  const groupSymbolSet = useMemo(() => {
+    if (!activeGroup) return null
+    return new Set(activeGroup.items.map((i) => i.symbol.toUpperCase()))
+  }, [activeGroup])
+
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else {
+      setSortField(field)
+      setSortDir(field === 'symbol' ? 'asc' : 'desc')
+    }
+  }
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) return <ArrowUpDown size={12} className="inline ml-1 opacity-40" />
+    return sortDir === 'asc'
+      ? <ArrowUp size={12} className="inline ml-1 text-blue-500" />
+      : <ArrowDown size={12} className="inline ml-1 text-blue-500" />
+  }
+
   const q = searchText.trim().toLowerCase()
-  const filtered = sourceList.filter((e) => {
-    if (marketFilter !== 'ALL' && e.market !== marketFilter) return false
-    if (classFilter !== 'ALL' && e.asset_class !== classFilter) return false
-    if (q && !`${e.symbol} ${e.name} ${e.issuer}`.toLowerCase().includes(q)) return false
-    return true
-  })
+  const filtered = useMemo(() => {
+    const list = etfs.filter((e) => {
+      if (groupSymbolSet && !groupSymbolSet.has(e.symbol.toUpperCase())) return false
+      if (marketFilter !== 'ALL' && e.market !== marketFilter) return false
+      if (classFilter !== 'ALL' && e.asset_class !== classFilter) return false
+      if (hideFutures && e.is_futures_or_leveraged) return false
+      if (q && !`${e.symbol} ${e.name} ${e.issuer}`.toLowerCase().includes(q)) return false
+      return true
+    })
+
+    list.sort((a, b) => {
+      let cmp = 0
+      if (sortField === 'symbol') {
+        cmp = a.symbol.localeCompare(b.symbol, 'en')
+      } else if (sortField === 'latest_date') {
+        const av = a.latest_date || a.latest_metrics_date || ''
+        const bv = b.latest_date || b.latest_metrics_date || ''
+        cmp = av.localeCompare(bv)
+      } else {
+        const av = a[sortField]
+        const bv = b[sortField]
+        const aMissing = av === null || av === undefined
+        const bMissing = bv === null || bv === undefined
+        if (aMissing && bMissing) cmp = 0
+        else if (aMissing) return 1
+        else if (bMissing) return -1
+        else cmp = Number(av) - Number(bv)
+      }
+      return sortDir === 'asc' ? cmp : -cmp
+    })
+    return list
+  }, [etfs, groupSymbolSet, marketFilter, classFilter, hideFutures, q, sortField, sortDir])
 
   const syncedCount = etfs.filter((e) => e.snapshot_count > 0).length
   const multiSnapCount = etfs.filter((e) => e.snapshot_count >= 2).length
@@ -75,8 +137,7 @@ export function DashboardPage({
     setNotice('')
     try {
       const r = await api.syncTwMarketCatalog()
-      setNotice(`已同步全台股市場 ETF 規模指標：共 ${r.total_tw_etfs} 檔（新增 ${r.new_added} 檔至目錄，更新 ${r.metrics_updated} 筆淨值/單位數/折溢價）。`)
-      await loadCatalog()
+      setNotice(`已同步全台股市場 ETF：共 ${r.total_tw_etfs} 檔（新增 ${r.new_added} 檔，更新 ${r.metrics_updated} 筆規模/淨值/折溢價）。`)
       onRefresh()
     } catch (err: any) {
       setNotice(`同步全台 ETF 目錄失敗：${err.message}`)
@@ -87,17 +148,13 @@ export function DashboardPage({
 
   const handleToggleTrack = async (e: EtfItem) => {
     await api.updateEtf(e.id, { track_holdings: !e.track_holdings })
-    await loadCatalog()
     onRefresh()
   }
 
   const handleSyncOne = async (e: EtfItem) => {
     setNotice(`正在抓取 ${e.symbol}（${e.name}）持股明細...`)
-    if (!e.track_holdings) {
-      await api.updateEtf(e.id, { track_holdings: true })
-    }
+    if (!e.track_holdings) await api.updateEtf(e.id, { track_holdings: true })
     await onSync(e.market, [e.id])
-    if (showAllCatalog) await loadCatalog()
   }
 
   const handleBackfill = async (e: EtfItem) => {
@@ -164,6 +221,35 @@ export function DashboardPage({
       )}
 
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 overflow-hidden">
+        {/* Custom Group Bar */}
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              onClick={() => setActiveGroupId('ALL')}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${activeGroupId === 'ALL' ? 'bg-sky-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+            >
+              全部清單 ({etfs.length})
+            </button>
+            {groups.map((g) => (
+              <button
+                key={g.id}
+                onClick={() => setActiveGroupId(g.id)}
+                className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${activeGroupId === g.id ? 'bg-sky-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+              >
+                <span className={`mr-1 text-[10px] ${activeGroupId === g.id ? 'text-sky-100' : 'text-slate-400'}`}>{g.market}</span>
+                {g.name} ({g.items.length})
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={() => setManagerOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300 text-xs font-semibold hover:bg-sky-500/20"
+          >
+            <FolderCog size={14} /> 群組與名單管理中心
+          </button>
+        </div>
+
+        {/* Filters & Actions */}
         <div className="p-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-2">
             {(['ALL', 'TW', 'US'] as const).map((m) => (
@@ -176,19 +262,21 @@ export function DashboardPage({
                 {c === 'ALL' ? '全部類型' : c === 'EQUITY' ? '股票型' : '債券型'}
               </button>
             ))}
-            <button onClick={() => setShowAllCatalog((v) => !v)} className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${showAllCatalog ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40' : 'border-slate-300 dark:border-slate-700'}`}>
-              {showAllCatalog ? `全市場目錄 (${catalogEtfs.length})` : '檢視全台 366 檔目錄'}
-            </button>
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer ml-1">
+              <input type="checkbox" checked={hideFutures} onChange={(e) => setHideFutures(e.target.checked)} className="rounded" />
+              隱藏期貨/槓反
+            </label>
             <div className="relative">
               <Search size={13} className="absolute left-2.5 top-2 text-slate-400" />
               <input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder="搜尋代號/名稱..." className="pl-7 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs w-40" />
             </div>
+            <span className="text-xs text-slate-400">顯示 {filtered.length} 檔</span>
           </div>
 
           {!IS_STATIC_MODE && (
             <div className="flex flex-wrap items-center gap-2">
               <button onClick={handleSyncCatalog} disabled={catalogBusy} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-300 text-xs hover:bg-amber-500/10 disabled:opacity-50">
-                <Database size={13} /> {catalogBusy ? '同步中...' : '同步全台 366 檔規模'}
+                <Database size={13} /> {catalogBusy ? '同步中...' : '更新全台規模'}
               </button>
               <button onClick={() => setImportOpen(true)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                 <Upload size={13} /> 匯入 CSV
@@ -202,86 +290,96 @@ export function DashboardPage({
 
         <div className="overflow-x-auto max-h-[680px]">
           <table className="w-full text-sm">
-            <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-xs text-slate-500 dark:text-slate-400 z-10">
+            <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-xs text-slate-500 dark:text-slate-400 z-10 select-none">
               <tr>
-                <th className="text-left px-4 py-3 font-medium">代號 / 名稱</th>
+                <th className="text-left px-4 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('symbol')}>代號 / 名稱{renderSortIcon('symbol')}</th>
                 <th className="text-center px-2 py-3 font-medium">市場/類型</th>
-                <th className="text-right px-3 py-3 font-medium">最新規模 (AUM)</th>
-                <th className="text-right px-3 py-3 font-medium">淨值 (NAV)</th>
-                <th className="text-right px-3 py-3 font-medium">折溢價</th>
-                <th className="text-right px-3 py-3 font-medium">單日申贖流向</th>
-                <th className="text-right px-3 py-3 font-medium">成分檔數</th>
-                <th className="text-center px-3 py-3 font-medium">最新日期 / 期數</th>
+                <th className="text-right px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('latest_aum_native')}>最新規模 (AUM){renderSortIcon('latest_aum_native')}</th>
+                <th className="text-right px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('latest_nav')}>淨值 (NAV){renderSortIcon('latest_nav')}</th>
+                <th className="text-right px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('latest_premium_discount_pct')}>折溢價{renderSortIcon('latest_premium_discount_pct')}</th>
+                <th className="text-right px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('latest_daily_flow_native')}>單日申贖流向{renderSortIcon('latest_daily_flow_native')}</th>
+                <th className="text-right px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('total_holdings')}>成分檔數{renderSortIcon('total_holdings')}</th>
+                <th className="text-center px-3 py-3 font-medium cursor-pointer hover:text-blue-500" onClick={() => toggleSort('latest_date')}>最新日期 / 期數{renderSortIcon('latest_date')}</th>
                 {!IS_STATIC_MODE && <th className="text-right px-4 py-3 font-medium">操作</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-              {filtered.slice(0, 1000).map((e) => (
-                <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition">
-                  <td className="px-4 py-2.5">
-                    <button onClick={() => onOpenDetail(e.id)} className="text-left group">
-                      <div className="font-semibold text-blue-600 dark:text-blue-400 group-hover:underline flex items-center gap-1.5">
-                        {e.symbol}
-                        {!e.track_holdings && <span className="text-[10px] px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-500">僅規模</span>}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">{e.name}</div>
-                    </button>
-                  </td>
-                  <td className="px-2 py-2.5 text-center">
-                    <div className="inline-flex items-center gap-1">
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-200 dark:bg-slate-800">{e.market}</span>
-                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${e.asset_class === 'BOND' ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'bg-blue-500/15 text-blue-600 dark:text-blue-300'}`}>
-                        {e.asset_class === 'BOND' ? '債券' : '股票'}
-                      </span>
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5 text-right tabular-nums text-xs">{formatCompactCurrency(e.latest_aum_native, e.currency)}</td>
-                  <td className="px-3 py-2.5 text-right tabular-nums text-xs">{e.latest_nav ? e.latest_nav.toFixed(2) : '-'}</td>
-                  <td className={`px-3 py-2.5 text-right tabular-nums text-xs ${deltaTextClass(e.latest_premium_discount_pct)}`}>{formatPct(e.latest_premium_discount_pct, 2, true)}</td>
-                  <td className={`px-3 py-2.5 text-right tabular-nums text-xs font-medium ${deltaTextClass(e.latest_daily_flow_native ?? e.latest_unit_change)}`}>
-                    {e.latest_daily_flow_native !== null ? formatCompactCurrency(e.latest_daily_flow_native, e.currency, true) : (e.latest_unit_change ? formatCompactQty(e.latest_unit_change, true) : '-')}
-                  </td>
-                  <td className="px-3 py-2.5 text-right tabular-nums text-xs">{e.total_holdings ?? '-'}</td>
-                  <td className="px-3 py-2.5 text-center text-xs">
-                    {e.latest_date ? (
-                      <>
-                        <div>{e.latest_date}</div>
-                        <div className="text-[10px] text-slate-500">{e.snapshot_count} 期快照{e.source_name ? ` · ${e.source_name}` : ''}</div>
-                      </>
-                    ) : e.latest_metrics_date ? (
-                      <>
-                        <div className="text-emerald-600 dark:text-emerald-400 font-medium">規模已更新 ({e.latest_metrics_date})</div>
-                        <div className="text-[10px] text-slate-500">尚未抓持股（點 ↻ 立即抓）</div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="text-slate-400">尚未抓取</div>
-                        <div className="text-[10px] text-slate-500">0 期快照</div>
-                      </>
-                    )}
-                  </td>
-                  {!IS_STATIC_MODE && (
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+              {filtered.slice(0, 1000).map((e) => {
+                const note = groupNoteMap.get(e.symbol.toUpperCase())
+                return (
+                  <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition">
+                    <td className="px-4 py-2.5">
+                      <button onClick={() => onOpenDetail(e.id)} className="text-left group">
+                        <div className="font-semibold text-blue-600 dark:text-blue-400 group-hover:underline flex items-center gap-1.5">
+                          {e.symbol}
+                          {e.is_futures_or_leveraged && <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-600 dark:text-purple-300">期貨/槓反</span>}
+                          {!e.track_holdings && <span className="text-[10px] px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-500">僅規模</span>}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{e.name}</div>
+                        {note && <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">備註：{note}</div>}
+                      </button>
+                    </td>
+                    <td className="px-2 py-2.5 text-center">
                       <div className="inline-flex items-center gap-1">
-                        <button onClick={() => handleToggleTrack(e)} title={e.track_holdings ? '移出每日持股抓取' : '加入每日持股抓取'} className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-amber-500">
-                          {e.track_holdings ? <Eye size={14} /> : <EyeOff size={14} />}
-                        </button>
-                        <button onClick={() => handleSyncOne(e)} title="立即同步此檔持股明細" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-blue-500">
-                          <RefreshCw size={14} />
-                        </button>
-                        {e.market === 'US' && (
-                          <button onClick={() => handleBackfill(e)} disabled={busyId === e.id} title="回補歷史快照" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-500 disabled:opacity-40">
-                            <DownloadCloud size={14} />
-                          </button>
-                        )}
-                        <button onClick={() => handleDelete(e)} title="移除" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-rose-500">
-                          <Trash2 size={14} />
-                        </button>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-200 dark:bg-slate-800">{e.market}</span>
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${e.asset_class === 'BOND' ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'bg-blue-500/15 text-blue-600 dark:text-blue-300'}`}>
+                          {e.asset_class === 'BOND' ? '債券' : '股票'}
+                        </span>
                       </div>
                     </td>
-                  )}
-                </tr>
-              ))}
+                    <td className="px-3 py-2.5 text-right tabular-nums text-xs">{formatCompactCurrency(e.latest_aum_native, e.currency)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-xs">{e.latest_nav ? e.latest_nav.toFixed(2) : '-'}</td>
+                    <td className={`px-3 py-2.5 text-right tabular-nums text-xs ${deltaTextClass(e.latest_premium_discount_pct)}`}>{formatPct(e.latest_premium_discount_pct, 2, true)}</td>
+                    <td className={`px-3 py-2.5 text-right tabular-nums text-xs font-medium ${deltaTextClass(e.latest_daily_flow_native ?? e.latest_unit_change)}`}>
+                      {e.latest_daily_flow_native !== null ? formatCompactCurrency(e.latest_daily_flow_native, e.currency, true) : (e.latest_unit_change ? formatCompactQty(e.latest_unit_change, true) : '-')}
+                    </td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-xs">{e.total_holdings ?? '-'}</td>
+                    <td className="px-3 py-2.5 text-center text-xs">
+                      {e.latest_date ? (
+                        <>
+                          <div>{e.latest_date}</div>
+                          <div className="text-[10px] text-slate-500">{e.snapshot_count} 期快照{e.source_name ? ` · ${e.source_name}` : ''}</div>
+                        </>
+                      ) : e.is_futures_or_leveraged ? (
+                        <>
+                          <div className="text-purple-600 dark:text-purple-300 font-medium">規模已更新 ({e.latest_metrics_date || '-'})</div>
+                          <div className="text-[10px] text-slate-500">期貨/槓反 · 無現股成分表</div>
+                        </>
+                      ) : e.latest_metrics_date ? (
+                        <>
+                          <div className="text-emerald-600 dark:text-emerald-400 font-medium">規模已更新 ({e.latest_metrics_date})</div>
+                          <div className="text-[10px] text-slate-500">新掛牌/待建檔（點 ↻ 重試）</div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-slate-400">尚未抓取</div>
+                          <div className="text-[10px] text-slate-500">0 期快照</div>
+                        </>
+                      )}
+                    </td>
+                    {!IS_STATIC_MODE && (
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button onClick={() => handleToggleTrack(e)} title={e.track_holdings ? '移出每日持股抓取' : '加入每日持股抓取'} className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-amber-500">
+                            {e.track_holdings ? <Eye size={14} /> : <EyeOff size={14} />}
+                          </button>
+                          <button onClick={() => handleSyncOne(e)} title="立即同步此檔持股明細" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-blue-500">
+                            <RefreshCw size={14} />
+                          </button>
+                          {e.market === 'US' && (
+                            <button onClick={() => handleBackfill(e)} disabled={busyId === e.id} title="回補歷史快照" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-indigo-500 disabled:opacity-40">
+                              <DownloadCloud size={14} />
+                            </button>
+                          )}
+                          <button onClick={() => handleDelete(e)} title="移除" className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-rose-500">
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
@@ -301,6 +399,18 @@ export function DashboardPage({
         </div>
       )}
 
+      <WatchlistManagerModal
+        open={managerOpen}
+        etfs={etfs}
+        groups={groups}
+        onClose={() => setManagerOpen(false)}
+        onChange={(next) => {
+          setGroups(next)
+          if (activeGroupId !== 'ALL' && !next.some((g) => g.id === activeGroupId)) {
+            setActiveGroupId('ALL')
+          }
+        }}
+      />
       {!IS_STATIC_MODE && <AddEtfModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={onRefresh} />}
       {!IS_STATIC_MODE && <ImportCsvModal open={importOpen} etfs={etfs} onClose={() => setImportOpen(false)} onImported={onRefresh} />}
     </div>

@@ -341,12 +341,25 @@ def sync_tw_market_catalog() -> dict[str, Any]:
     inserted = 0
     metrics_saved = 0
     with db_session() as conn:
+        ezmoney_codes = {
+            "00981A": "49YTW",
+            "00403A": "63YTW",
+            "00939": "46YTW",
+            "00988A": "61YTW",
+            "00411A": "64YTW",
+            "00987D": "65YTW",
+            "00757": "36YTW",
+            "00853B": "37YTW",
+            "00931B": "44YTW",
+            "00966B": "47YTW",
+            "009811": "50YTW",
+        }
         for sym, entry in catalog.items():
             inferred_adapter = "tw_yuanta" if entry.name.startswith("元大") else "tw_moneydj"
             adapter_cfg = "{}"
-            if sym == "00981A":
+            if sym in ezmoney_codes:
                 inferred_adapter = "tw_ezmoney"
-                adapter_cfg = '{"fund_code": "49YTW"}'
+                adapter_cfg = f'{{"fund_code": "{ezmoney_codes[sym]}"}}'
             row = conn.execute("SELECT id, adapter_key, track_holdings FROM etfs WHERE symbol = ?", (sym,)).fetchone()
             if row:
                 eid = int(row["id"])

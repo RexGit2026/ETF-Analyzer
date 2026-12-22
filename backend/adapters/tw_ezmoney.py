@@ -138,6 +138,37 @@ class EzMoneyAdapter(BaseHoldingAdapter):
                             country="Taiwan",
                         )
                     )
+            elif ac in ("BD", "BOND") and isinstance(details, list):
+                for d in details:
+                    code = str(d.get("DetailCode") or "").strip().upper()
+                    name = str(d.get("DetailName") or code).strip()
+                    if not code and not name:
+                        continue
+                    if not as_of_date and d.get("TranDate"):
+                        as_of_date = parse_date_str(str(d["TranDate"])[:10])
+                    par_val = parse_number(d.get("Share"))
+                    mv = parse_number(d.get("Amount"))
+                    weight = parse_number(d.get("NavRate"))
+                    if weight is None and mv is not None and aum_native:
+                        weight = mv / aum_native * 100.0
+                    from backend.adapters.base import extract_bond_info_from_name, normalize_constituent_key
+                    coupon, maturity = extract_bond_info_from_name(name)
+                    isin = code if len(code) >= 8 else None
+                    ckey = normalize_constituent_key("TW", "BOND", None, isin, name, coupon, maturity)
+                    holdings.append(
+                        HoldingRecord(
+                            constituent_key=ckey,
+                            holding_type="BOND",
+                            name=name,
+                            weight_pct=round(weight or 0.0, 4),
+                            isin_or_cusip=isin,
+                            par_value=par_val,
+                            market_value=mv,
+                            currency=str(d.get("MoneyType") or "USD").upper(),
+                            coupon_rate=coupon,
+                            maturity_date=maturity,
+                        )
+                    )
             elif ac in SUMMARY_ASSET_NAMES:
                 val = parse_number(block.get("Value"))
                 if val is None or val == 0:

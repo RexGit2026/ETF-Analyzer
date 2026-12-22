@@ -14,6 +14,14 @@ from backend.services.sync_service import save_snapshot
 router = APIRouter(prefix="/api/etfs", tags=["etfs"])
 
 
+def _is_futures_or_leveraged(symbol: str, name: str) -> bool:
+    sym = str(symbol or "").upper()
+    nm = str(name or "")
+    if sym.endswith(("L", "R", "U")):
+        return True
+    return any(k in nm for k in ("正2", "反1", "反2", "期貨", "原油", "黃金", "白銀", "黃豆", "銅", "日圓"))
+
+
 def _enrich_etf(conn: Any, row: Any) -> dict[str, Any]:
     d = dict(row)
     eid = int(d["id"])
@@ -23,6 +31,7 @@ def _enrich_etf(conn: Any, row: Any) -> dict[str, Any]:
         d["adapter_config"] = {}
     d["is_active"] = bool(d["is_active"])
     d["track_holdings"] = bool(d.get("track_holdings", 1))
+    d["is_futures_or_leveraged"] = _is_futures_or_leveraged(d["symbol"], d["name"])
 
     snaps = conn.execute(
         """

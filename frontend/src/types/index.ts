@@ -16,6 +16,7 @@ export interface EtfItem {
   update_cadence: 'DAILY' | 'MONTHLY'
   is_active: boolean
   track_holdings: boolean
+  is_futures_or_leveraged?: boolean
   created_at: string
   latest_date: string | null
   previous_date: string | null
@@ -190,4 +191,21 @@ export interface AlertEvent {
   message: string
   is_read: boolean
   created_at: string
+}
+
+export interface WatchlistEntry {
+  symbol: string
+  market: Market
+  name: string
+  category: string
+  note: string
+}
+
+export interface WatchlistGroup {
+  id: string
+  name: string
+  market: 'TW' | 'US' | 'MIX'
+  description: string
+  is_preset: boolean
+  items: WatchlistEntry[]
 }
