@@ -12,6 +12,9 @@ from backend.adapters.tw_metrics import fetch_tw_all_etf_catalog, fetch_tw_all_e
 from backend.database import db_session, get_settings_map, now_iso
 from backend.services.alert_service import evaluate_alerts_for_etf
 from backend.services.market_data import (
+    load_tw_name_to_ticker_map,
+    normalize_tw_stock_name,
+    repair_tw_holding_tickers,
     sync_fx_rate,
     sync_tw_prices,
     sync_us_prices_and_metrics,
@@ -43,6 +46,21 @@ def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -
     aum = snap.aum_native or (snap.metrics.aum_native if snap.metrics else None)
     nav = snap.nav_native or (snap.metrics.nav if snap.metrics else None)
 
+    etf_meta = conn.execute("SELECT market FROM etfs WHERE id=?", (etf_id,)).fetchone()
+    is_tw = bool(etf_meta and etf_meta["market"] == "TW")
+    tw_name_map = load_tw_name_to_ticker_map(conn) if is_tw else {}
+
+    resolved_holdings = []
+    for h in snap.holdings:
+        ticker = h.ticker
+        ckey = h.constituent_key
+        if is_tw and h.holding_type == "EQUITY" and not ticker:
+            code = tw_name_map.get(normalize_tw_stock_name(h.name))
+            if code:
+                ticker = code
+                ckey = f"TW:{code}"
+        resolved_holdings.append((h, ticker, ckey))
+
     conn.execute(
         """
         INSERT INTO snapshots
@@ -58,7 +76,7 @@ def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -
             status=excluded.status,
             error_message=excluded.error_message
         """,
-        (etf_id, snap.as_of_date, ts, snap.source_name, len(snap.holdings), total_w, aum, nav, snap.status, snap.error_message),
+        (etf_id, snap.as_of_date, ts, snap.source_name, len(resolved_holdings), total_w, aum, nav, snap.status, snap.error_message),
     )
     snap_id = int(
         conn.execute("SELECT id FROM snapshots WHERE etf_id=? AND as_of_date=?", (etf_id, snap.as_of_date)).fetchone()["id"]
@@ -76,9 +94,9 @@ def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -
                 snap_id,
                 etf_id,
                 snap.as_of_date,
-                h.constituent_key,
+                ckey,
                 h.holding_type,
-                h.ticker,
+                ticker,
                 h.isin_or_cusip,
                 h.name,
                 h.shares,
@@ -92,12 +110,12 @@ def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -
                 h.maturity_date,
                 h.credit_rating,
             )
-            for h in snap.holdings
+            for h, ticker, ckey in resolved_holdings
         ],
     )
     if snap.metrics:
         upsert_etf_metric(conn, etf_id, snap.metrics)
-    return len(snap.holdings)
+    return len(resolved_holdings)
 
 
 def _log_sync(
@@ -162,7 +180,7 @@ def run_sync(
         has_tw = any(e["market"] == "TW" for e in etf_rows)
         has_us = any(e["market"] == "US" for e in etf_rows)
 
-        # 1) Bulk fetch TW official metrics (ALL ~366 TW ETFs: shares_outstanding, NAV, unit_change, premium/discount)
+        # 1) Bulk fetch TW official metrics + ensure TW stock name->ticker directory exists before saving MoneyDJ rows
         tw_metrics_map = {}
         if has_tw:
             SYNC_STATUS["current_symbol"] = "TWSE_ETF_METRICS"
@@ -173,6 +191,9 @@ def run_sync(
                     for e in all_tw:
                         if e["symbol"] in tw_metrics_map:
                             upsert_etf_metric(conn, int(e["id"]), tw_metrics_map[e["symbol"]])
+                    dir_cnt = conn.execute("SELECT COUNT(*) FROM tw_stock_directory").fetchone()[0]
+                    if dir_cnt < 100:
+                        sync_tw_prices(conn)
             except Exception as exc:
                 logger.warning("Bulk TW ETF metrics fetch failed: %s", exc)
 

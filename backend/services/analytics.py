@@ -830,6 +830,20 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
     if not q:
         return {"query": "", "matches": []}
     like = f"%{q}%"
+    # Expand search terms via TWSE/TPEx stock directory so ticker <-> Chinese name always match
+    extra_terms: list[str] = []
+    try:
+        dir_rows = conn.execute(
+            "SELECT ticker, name FROM tw_stock_directory WHERE ticker = ? OR norm_name = ?",
+            (q.upper(), q.replace("臺", "台").upper()),
+        ).fetchall()
+        for dr in dir_rows:
+            extra_terms.append(str(dr["ticker"]))
+            extra_terms.append(str(dr["name"]))
+    except Exception:
+        pass
+    patterns = list(dict.fromkeys([like] + [f"%{t}%" for t in extra_terms if t]))
+
     etfs = conn.execute("SELECT * FROM etfs WHERE is_active = 1").fetchall()
     matches: list[dict[str, Any]] = []
 
@@ -840,14 +854,19 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
             continue
         latest_dt = snaps[0]["as_of_date"]
         prev_dt = snaps[1]["as_of_date"] if len(snaps) > 1 else None
+        clauses = []
+        params: list[Any] = [eid, latest_dt]
+        for pat in patterns:
+            clauses.append("(ticker LIKE ? OR name LIKE ? OR constituent_key LIKE ? OR isin_or_cusip LIKE ?)")
+            params.extend([pat, pat, pat, pat])
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM holdings
             WHERE etf_id = ? AND as_of_date = ?
-              AND (ticker LIKE ? OR name LIKE ? OR constituent_key LIKE ? OR isin_or_cusip LIKE ?)
+              AND ({' OR '.join(clauses)})
             ORDER BY weight_pct DESC
             """,
-            (eid, latest_dt, like, like, like, like),
+            params,
         ).fetchall()
         for r in rows:
             prev_row = None

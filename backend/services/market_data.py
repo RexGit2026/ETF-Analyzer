@@ -17,9 +17,20 @@ TPEX_PRICES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close
 FX_FALLBACK_URL = "https://open.er-api.com/v6/latest/USD"
 
 
+def normalize_tw_stock_name(name: str) -> str:
+    """Normalize Taiwan stock display name for matching across MoneyDJ, TWSE and TPEx."""
+    import re as _re
+
+    s = (name or "").strip().replace("\u3000", "").replace(" ", "").replace("臺", "台")
+    s = _re.sub(r"[*＊]+$", "", s)
+    return s.upper()
+
+
 def sync_tw_prices(conn: sqlite3.Connection) -> int:
-    """Bulk-fetch closing prices for all TWSE & TPEx listed stocks and store in market_prices."""
+    """Bulk-fetch closing prices and company name directory for all TWSE & TPEx listed stocks."""
     saved = 0
+    ts = datetime.now().isoformat(timespec="seconds")
+    dir_batch: list[tuple[str, str, str, str, str]] = []
     with httpx.Client(timeout=25.0, follow_redirects=True, headers=default_headers()) as client:
         # TWSE listed
         try:
@@ -29,8 +40,11 @@ def sync_tw_prices(conn: sqlite3.Connection) -> int:
                 batch = []
                 for item in rows:
                     code = str(item.get("Code") or "").strip().upper()
+                    name = str(item.get("Name") or "").strip()
                     price = parse_number(item.get("ClosingPrice"))
                     date_str = parse_date_str(item.get("Date")) or datetime.now().strftime("%Y-%m-%d")
+                    if code and name:
+                        dir_batch.append((code, name, normalize_tw_stock_name(name), "TWSE", ts))
                     if code and price is not None and price > 0:
                         batch.append((f"TW:{code}", date_str, price, "TWD", "twse_openapi"))
                 if batch:
@@ -55,8 +69,11 @@ def sync_tw_prices(conn: sqlite3.Connection) -> int:
                 batch = []
                 for item in rows:
                     code = str(item.get("SecuritiesCompanyCode") or "").strip().upper()
+                    name = str(item.get("CompanyName") or "").strip()
                     price = parse_number(item.get("Close"))
                     date_str = parse_date_str(item.get("Date")) or datetime.now().strftime("%Y-%m-%d")
+                    if code and name:
+                        dir_batch.append((code, name, normalize_tw_stock_name(name), "TPEX", ts))
                     if code and price is not None and price > 0:
                         batch.append((f"TW:{code}", date_str, price, "TWD", "tpex_openapi"))
                 if batch:
@@ -72,7 +89,84 @@ def sync_tw_prices(conn: sqlite3.Connection) -> int:
                     saved += len(batch)
         except Exception as exc:
             logger.warning("TPEx OpenAPI prices fetch failed: %s", exc)
+
+    if dir_batch:
+        conn.executemany(
+            """
+            INSERT INTO tw_stock_directory (ticker, name, norm_name, market, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                name=excluded.name, norm_name=excluded.norm_name, market=excluded.market, updated_at=excluded.updated_at
+            """,
+            dir_batch,
+        )
     return saved
+
+
+def load_tw_name_to_ticker_map(conn: sqlite3.Connection) -> dict[str, str]:
+    """Build normalized Chinese stock name -> TW ticker code map from TWSE/TPEx directory and known holdings."""
+    import re as _re
+
+    mapping: dict[str, str] = {}
+    # 1) Supplement from already-resolved holdings (covers ETFs/stocks not in daily equity quotes)
+    hrows = conn.execute(
+        """
+        SELECT DISTINCT name, ticker
+        FROM holdings
+        WHERE holding_type = 'EQUITY' AND ticker IS NOT NULL AND ticker != '' AND constituent_key LIKE 'TW:%'
+        """
+    ).fetchall()
+    for r in hrows:
+        tk = str(r["ticker"]).strip().upper()
+        if _re.match(r"^\d{4,6}[A-Z]?$", tk):
+            nm = normalize_tw_stock_name(str(r["name"]))
+            if nm:
+                mapping[nm] = tk
+
+    # 2) Authoritative TWSE / TPEx official directory overrides any heuristic entries
+    drows = conn.execute("SELECT ticker, name, norm_name FROM tw_stock_directory").fetchall()
+    for r in drows:
+        tk = str(r["ticker"]).strip().upper()
+        nn = str(r["norm_name"] or normalize_tw_stock_name(str(r["name"]))).strip()
+        if nn:
+            mapping[nn] = tk
+        # Also register raw name without trailing -KY if unambiguous
+        if nn.endswith("-KY") and nn[:-3] not in mapping:
+            mapping[nn[:-3]] = tk
+    return mapping
+
+
+def repair_tw_holding_tickers(conn: sqlite3.Connection) -> int:
+    """Backfill missing ticker & normalize constituent_key ('TW:聯茂' -> 'TW:6213') for existing TW equity holdings."""
+    name_map = load_tw_name_to_ticker_map(conn)
+    if not name_map:
+        return 0
+    rows = conn.execute(
+        """
+        SELECT id, snapshot_id, name, constituent_key
+        FROM holdings
+        WHERE holding_type = 'EQUITY'
+          AND (ticker IS NULL OR ticker = '')
+          AND constituent_key LIKE 'TW:%'
+        """
+    ).fetchall()
+    updated = 0
+    updates: list[tuple[str, str, int]] = []
+    for r in rows:
+        nn = normalize_tw_stock_name(str(r["name"]))
+        code = name_map.get(nn)
+        if not code:
+            continue
+        new_key = f"TW:{code}"
+        if r["constituent_key"] != new_key:
+            updates.append((code, new_key, int(r["id"])))
+    if updates:
+        conn.executemany(
+            "UPDATE holdings SET ticker = ?, constituent_key = ? WHERE id = ?",
+            updates,
+        )
+        updated = len(updates)
+    return updated
 
 
 def _ensure_ascii_ca_bundle() -> None:

@@ -157,12 +157,21 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tw_stock_directory (
+    ticker TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    norm_name TEXT NOT NULL,
+    market TEXT NOT NULL DEFAULT 'TWSE',
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_snapshots_etf_date ON snapshots(etf_id, as_of_date DESC);
 CREATE INDEX IF NOT EXISTS idx_holdings_snapshot ON holdings(snapshot_id);
 CREATE INDEX IF NOT EXISTS idx_holdings_etf_date ON holdings(etf_id, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_holdings_constituent_date ON holdings(constituent_key, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_metrics_etf_date ON etf_daily_metrics(etf_id, as_of_date DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_events_read_created ON alert_events(is_read, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tw_stock_norm_name ON tw_stock_directory(norm_name);
 """
 
 

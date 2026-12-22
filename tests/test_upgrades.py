@@ -148,3 +148,46 @@ def test_sync_tw_market_catalog_enables_track_holdings(tmp_path: Path, monkeypat
         assert r1["adapter_key"] == "tw_yuanta" and r1["track_holdings"] == 1
         assert r2["adapter_key"] == "tw_moneydj" and r2["track_holdings"] == 1
 
+
+def test_tw_ticker_resolution_and_repair(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "dir.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_reverse_lookup
+    from backend.services.market_data import repair_tw_holding_tickers
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        conn.execute(
+            "INSERT INTO tw_stock_directory (ticker, name, norm_name, market, updated_at) VALUES ('6213', '聯茂', '聯茂', 'TWSE', '2026-12-22')"
+        )
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_0056 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0056'").fetchone()["id"])
+
+        # New MoneyDJ snapshot without ticker -> auto-resolved to TW:6213 on save
+        save_snapshot(conn, id_0050, SnapshotResult(
+            as_of_date="2026-12-22",
+            source_name="moneydj_basic0007a",
+            holdings=[HoldingRecord("TW:聯茂", "EQUITY", "聯茂", 1.5, ticker=None, shares=10000.0)],
+        ))
+        h = conn.execute("SELECT ticker, constituent_key FROM holdings WHERE etf_id=?", (id_0050,)).fetchone()
+        assert h["ticker"] == "6213" and h["constituent_key"] == "TW:6213"
+
+        # Simulate legacy unresolved row directly in DB and verify repair_tw_holding_tickers fixes it
+        save_snapshot(conn, id_0056, SnapshotResult(
+            as_of_date="2026-11-30",
+            source_name="moneydj_basic0007a",
+            holdings=[HoldingRecord("TW:聯茂", "EQUITY", "聯茂", 0.5, ticker="6213", shares=5000.0)],
+        ))
+        conn.execute("UPDATE holdings SET ticker=NULL, constituent_key='TW:聯茂' WHERE etf_id=?", (id_0056,))
+        repaired = repair_tw_holding_tickers(conn)
+        assert repaired == 1
+
+        rev = compute_reverse_lookup(conn, "6213")
+        assert rev["total"] == 2
+
+
