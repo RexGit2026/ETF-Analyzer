@@ -45,18 +45,14 @@ export function DashboardPage({
   const [notice, setNotice] = useState('')
 
   const loadWidgets = async () => {
-    try {
-      const [lb, ev, wl] = await Promise.all([
-        api.getAumLeaderboard('ALL', 30),
-        api.getAlertEvents(false),
-        api.getWatchlists(),
-      ])
-      setLeaderboard(lb)
-      setEvents(ev.events.slice(0, 6))
-      setGroups(wl.groups || [])
-    } catch {
-      // ignore
-    }
+    const [lbRes, evRes, wlRes] = await Promise.allSettled([
+      api.getAumLeaderboard('ALL', 30),
+      api.getAlertEvents(false),
+      api.getWatchlists(),
+    ])
+    if (lbRes.status === 'fulfilled') setLeaderboard(lbRes.value)
+    if (evRes.status === 'fulfilled') setEvents(evRes.value.events.slice(0, 6))
+    if (wlRes.status === 'fulfilled') setGroups(wlRes.value.groups || [])
   }
 
   useEffect(() => {

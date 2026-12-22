@@ -41,9 +41,19 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
     return m
   }, [etfs])
 
+  const activeGroup = localGroups.find((g) => g.id === activeId) || localGroups[0]
+
+  const quickAddMatches = useMemo(() => {
+    const q = quickAdd.trim().toLowerCase()
+    if (!q) return []
+    const existing = new Set((activeGroup?.items || []).map((i) => i.symbol.toUpperCase()))
+    return etfs
+      .filter((e) => !existing.has(e.symbol.toUpperCase()) && `${e.symbol} ${e.name}`.toLowerCase().includes(q))
+      .slice(0, 8)
+  }, [quickAdd, etfs, activeGroup])
+
   if (!open) return null
 
-  const activeGroup = localGroups.find((g) => g.id === activeId) || localGroups[0]
   const otherGroups = localGroups.filter((g) => g.id !== activeGroup?.id)
   const resolvedTargetId = otherGroups.some((g) => g.id === targetGroupId) ? targetGroupId : (otherGroups[0]?.id || '')
 
@@ -118,12 +128,16 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
 
   const resetDefaults = async () => {
     if (!confirm('確定要將所有群組還原為系統預設值嗎？')) return
-    const res = await api.resetWatchlists()
-    setLocalGroups(res.groups)
-    onChange(res.groups)
-    setActiveId(res.groups[0]?.id || '')
-    setSelectedSyms(new Set())
-    showToast('已還原預設群組')
+    try {
+      const res = await api.resetWatchlists()
+      setLocalGroups(res.groups)
+      onChange(res.groups)
+      setActiveId(res.groups[0]?.id || '')
+      setSelectedSyms(new Set())
+      showToast('已還原預設群組')
+    } catch (e: any) {
+      showToast(`還原失敗：${e.message}`)
+    }
   }
 
   const updateActiveGroup = (patch: Partial<WatchlistGroup>, toastMsg?: string) => {
@@ -146,15 +160,6 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
     setSelectedSyms(nextSel)
     updateActiveGroup({ items })
   }
-
-  const quickAddMatches = useMemo(() => {
-    const q = quickAdd.trim().toLowerCase()
-    if (!q) return []
-    const existing = new Set((activeGroup?.items || []).map((i) => i.symbol.toUpperCase()))
-    return etfs
-      .filter((e) => !existing.has(e.symbol.toUpperCase()) && `${e.symbol} ${e.name}`.toLowerCase().includes(q))
-      .slice(0, 8)
-  }, [quickAdd, etfs, activeGroup])
 
   const addEtfToGroup = (e: EtfItem) => {
     if (!activeGroup) return
@@ -245,7 +250,13 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
     if (!activeGroup) return
     const rows = ['代號,市場,名稱,分類,備註']
     for (const it of activeGroup.items) {
-      rows.push([it.symbol, it.market, `"${it.name.replace(/"/g, '""')}"`, `"${it.category.replace(/"/g, '""')}"`, `"${it.note.replace(/"/g, '""')}"`].join(','))
+      rows.push([
+        it.symbol,
+        it.market,
+        `"${(it.name || '').replace(/"/g, '""')}"`,
+        `"${(it.category || '').replace(/"/g, '""')}"`,
+        `"${(it.note || '').replace(/"/g, '""')}"`,
+      ].join(','))
     }
     const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' })
     const a = document.createElement('a')
@@ -355,7 +366,7 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
           </div>
 
           {/* Right editor panel */}
-          {activeGroup && (
+          {activeGroup ? (
             <div className="flex-1 flex flex-col min-w-0 p-4 gap-3 overflow-hidden">
               <div className="flex flex-wrap items-center gap-2">
                 <select
@@ -471,13 +482,13 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
                               <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${it.market === 'TW' ? 'bg-sky-500/15 text-sky-500' : 'bg-indigo-500/15 text-indigo-400'}`}>{it.market}</span>
                             </td>
                             <td className="px-2 py-1.5">
-                              <input value={it.name} onChange={(e) => updateItem(it.symbol, { name: e.target.value })} className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
+                              <input value={it.name || ''} onChange={(e) => updateItem(it.symbol, { name: e.target.value })} className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
                             </td>
                             <td className="px-2 py-1.5">
-                              <input value={it.category} onChange={(e) => updateItem(it.symbol, { category: e.target.value })} placeholder="分類..." className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
+                              <input value={it.category || ''} onChange={(e) => updateItem(it.symbol, { category: e.target.value })} placeholder="分類..." className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
                             </td>
                             <td className="px-2 py-1.5">
-                              <input value={it.note} onChange={(e) => updateItem(it.symbol, { note: e.target.value })} placeholder="備註..." className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
+                              <input value={it.note || ''} onChange={(e) => updateItem(it.symbol, { note: e.target.value })} placeholder="備註..." className="w-full rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-sky-500 bg-transparent px-1.5 py-1" />
                             </td>
                             <td className="px-2 py-1.5 text-center">
                               <button onClick={() => removeItem(it.symbol)} className="text-slate-400 hover:text-rose-500"><X size={13} /></button>
@@ -509,6 +520,18 @@ export function WatchlistManagerModal({ open, etfs, groups, onClose, onChange }:
                   </div>
                 </div>
               )}
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-sm text-slate-500 dark:text-slate-400 gap-3">
+              <p>目前尚無任何群組資料（若剛更新程式，請重啟本機伺服器後再試）。</p>
+              <div className="flex items-center gap-2">
+                <button onClick={addGroup} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium">
+                  <Plus size={13} /> 新增群組
+                </button>
+                <button onClick={resetDefaults} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <RotateCcw size={12} /> 還原預設
+                </button>
+              </div>
             </div>
           )}
         </div>

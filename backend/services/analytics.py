@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -829,20 +830,46 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
     q = (query or "").strip()
     if not q:
         return {"query": "", "matches": []}
-    like = f"%{q}%"
+    q_up = q.upper()
     # Expand search terms via TWSE/TPEx stock directory so ticker <-> Chinese name always match
-    extra_terms: list[str] = []
+    dir_rows: list[Any] = []
     try:
         dir_rows = conn.execute(
             "SELECT ticker, name FROM tw_stock_directory WHERE ticker = ? OR norm_name = ?",
-            (q.upper(), q.replace("臺", "台").upper()),
+            (q_up, q.replace("臺", "台").upper()),
         ).fetchall()
-        for dr in dir_rows:
-            extra_terms.append(str(dr["ticker"]))
-            extra_terms.append(str(dr["name"]))
     except Exception:
         pass
-    patterns = list(dict.fromkeys([like] + [f"%{t}%" for t in extra_terms if t]))
+
+    exact_tickers: list[str] = []
+    for dr in dir_rows:
+        tk = str(dr["ticker"]).strip().upper()
+        if tk and tk not in exact_tickers:
+            exact_tickers.append(tk)
+    if re.fullmatch(r"[A-Za-z0-9.\-]{1,10}", q) and q_up not in exact_tickers:
+        exact_tickers.append(q_up)
+
+    name_terms: list[str] = []
+
+    def _add_name_term(term: str) -> None:
+        t = (term or "").strip()
+        if not t:
+            return
+        variants = [t]
+        if "台" in t:
+            variants.append(t.replace("台", "臺"))
+        if "臺" in t:
+            variants.append(t.replace("臺", "台"))
+        for v in variants:
+            if v not in name_terms:
+                name_terms.append(v)
+
+    for dr in dir_rows:
+        _add_name_term(str(dr["name"]))
+    if not (q.isdigit() and dir_rows):
+        _add_name_term(q)
+
+    allow_isin_substr = len(q_up) >= 8 and bool(re.fullmatch(r"[A-Za-z0-9:\-]+", q_up))
 
     etfs = conn.execute("SELECT * FROM etfs WHERE is_active = 1").fetchall()
     matches: list[dict[str, Any]] = []
@@ -854,11 +881,25 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
             continue
         latest_dt = snaps[0]["as_of_date"]
         prev_dt = snaps[1]["as_of_date"] if len(snaps) > 1 else None
-        clauses = []
+        clauses: list[str] = []
         params: list[Any] = [eid, latest_dt]
-        for pat in patterns:
-            clauses.append("(ticker LIKE ? OR name LIKE ? OR constituent_key LIKE ? OR isin_or_cusip LIKE ?)")
-            params.extend([pat, pat, pat, pat])
+        for tk in exact_tickers:
+            clauses.append(
+                "(UPPER(ticker) = ? OR UPPER(ticker) LIKE ? OR UPPER(constituent_key) IN (?, ?, ?) "
+                "OR UPPER(constituent_key) LIKE ? OR UPPER(constituent_key) LIKE ?)"
+            )
+            params.extend([tk, f"{tk} %", f"TW:{tk}", f"US:{tk}", tk, f"TW:{tk} %", f"US:{tk} %"])
+        clauses.append("(UPPER(isin_or_cusip) = ? OR UPPER(constituent_key) = ?)")
+        params.extend([q_up, f"BOND:{q_up}"])
+        if allow_isin_substr:
+            clauses.append("UPPER(isin_or_cusip) LIKE ?")
+            params.append(f"%{q_up}%")
+        for nt in name_terms:
+            if nt.isdigit():
+                clauses.append("(holding_type != 'BOND' AND name LIKE ?)")
+            else:
+                clauses.append("name LIKE ?")
+            params.append(f"%{nt}%")
         rows = conn.execute(
             f"""
             SELECT * FROM holdings

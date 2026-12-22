@@ -215,4 +215,59 @@ def test_watchlists_service_and_futures_flag(tmp_path: Path):
     assert len(reset["groups"]) == 5
 
 
+def test_reverse_lookup_no_bond_cusip_false_positive(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "rev.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_reverse_lookup
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        conn.execute(
+            "INSERT INTO tw_stock_directory (ticker, name, norm_name, market, updated_at) VALUES ('3036', '文曄', '文曄', 'TWSE', '2026-12-22')"
+        )
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_0056 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0056'").fetchone()["id"])
+        id_agg = int(conn.execute("SELECT id FROM etfs WHERE symbol='AGG'").fetchone()["id"])
+
+        save_snapshot(conn, id_0050, SnapshotResult(
+            as_of_date="2026-12-22",
+            source_name="test",
+            holdings=[
+                HoldingRecord("TW:3036", "EQUITY", "文曄", 2.5, ticker="3036", shares=10000.0),
+                HoldingRecord("TW:NVDA US", "EQUITY", "NVIDIA CORP(輝達公司)", 5.0, ticker="NVDA US", shares=1000.0),
+            ],
+        ))
+        save_snapshot(conn, id_0056, SnapshotResult(
+            as_of_date="2026-12-22",
+            source_name="test",
+            holdings=[HoldingRecord("BOND:UV4493036", "BOND", "MEDTRONIC INC 4.625% 03/15/2045", 1.2, isin_or_cusip="UV4493036", par_value=150000.0)],
+        ))
+        save_snapshot(conn, id_agg, SnapshotResult(
+            as_of_date="2026-08-31",
+            source_name="test",
+            holdings=[HoldingRecord("BOND:US030360AD30", "BOND", "AMERICAN UNIVERSITY", 0.0015, isin_or_cusip="US030360AD30", par_value=2830000.0)],
+        ))
+
+        by_name = compute_reverse_lookup(conn, "文曄")
+        assert by_name["total"] == 1
+        assert by_name["matches"][0]["constituent_key"] == "TW:3036"
+
+        by_ticker = compute_reverse_lookup(conn, "3036")
+        assert by_ticker["total"] == 1
+        assert by_ticker["matches"][0]["constituent_key"] == "TW:3036"
+
+        by_isin = compute_reverse_lookup(conn, "US030360AD30")
+        assert by_isin["total"] == 1
+        assert by_isin["matches"][0]["etf_symbol"] == "AGG"
+
+        by_bbg = compute_reverse_lookup(conn, "NVDA")
+        assert by_bbg["total"] == 1
+        assert by_bbg["matches"][0]["constituent_key"] == "TW:NVDA US"
+
+
 

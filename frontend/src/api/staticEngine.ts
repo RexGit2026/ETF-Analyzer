@@ -465,6 +465,10 @@ export async function computeStaticPortfolioLookthrough(items: PortfolioItemInpu
 export async function computeStaticReverseLookup(q: string) {
   const query = q.trim().toLowerCase()
   if (!query) return { query: '', total: 0, matches: [] }
+  const qNorm = query.replace(/臺/g, '台')
+  const qUp = query.toUpperCase()
+  const isPureDigits = /^\d+$/.test(query)
+  const isLongCode = qUp.length >= 8 && /^[A-Z0-9:-]+$/.test(qUp)
   const etfs = await getStaticEtfs(true)
   const matches: any[] = []
   for (const e of etfs) {
@@ -473,8 +477,23 @@ export async function computeStaticReverseLookup(q: string) {
     if (!b || !b.snapshots.length) continue
     const dt = b.snapshots[0].as_of_date
     for (const h of b.holdings_by_date[dt] || []) {
-      const hay = `${h.ticker || ''} ${h.name || ''} ${h.constituent_key || ''} ${h.isin_or_cusip || ''}`.toLowerCase()
-      if (hay.includes(query)) {
+      const tickerUp = String(h.ticker || '').toUpperCase()
+      const ckUp = String(h.constituent_key || '').toUpperCase()
+      const isinUp = String(h.isin_or_cusip || '').toUpperCase()
+      const nameNorm = String(h.name || '').replace(/臺/g, '台').toLowerCase()
+      const matched =
+        tickerUp === qUp ||
+        tickerUp.startsWith(`${qUp} `) ||
+        ckUp === qUp ||
+        ckUp === `TW:${qUp}` ||
+        ckUp === `US:${qUp}` ||
+        ckUp === `BOND:${qUp}` ||
+        ckUp.startsWith(`TW:${qUp} `) ||
+        ckUp.startsWith(`US:${qUp} `) ||
+        isinUp === qUp ||
+        (isLongCode && isinUp.includes(qUp)) ||
+        ((!isPureDigits || h.holding_type !== 'BOND') && nameNorm.includes(qNorm))
+      if (matched) {
         matches.push({ etf_id: e.id, etf_symbol: e.symbol, etf_name: e.name, market: e.market, as_of_date: dt, constituent_key: h.constituent_key, ticker: h.ticker, name: h.name, weight_pct: Number(h.weight_pct || 0), delta_weight_pct: null, qty: holdingQty(h), delta_qty: null })
       }
     }
