@@ -1,6 +1,14 @@
 name: Daily ETF Sync & Deploy Pages
 
 on:
+  push:
+    branches: ["main"]
+    paths:
+      - "frontend/**"
+      - "backend/**"
+      - "data/watchlists.json"
+      - "data/etf_analyzer.db"
+      - ".github/workflows/daily-sync.yml"
   schedule:
     # 台股盤後：週一至週五 18:00 (TST) = 10:00 (UTC)
     - cron: "0 10 * * 1-5"
@@ -40,6 +48,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Sync all TW market metrics (~366 ETFs) and tracked holdings
+        if: github.event_name != 'push'
         run: |
           python -m backend.cli sync-tw-market || true
           python -m backend.cli sync --market ALL || true
@@ -50,6 +59,7 @@ jobs:
           python -m backend.cli export-static --out frontend/public/static-data --max-snapshots 20
 
       - name: Commit accumulated SQLite history back to repository
+        if: github.event_name != 'push'
         run: |
           if [ -f data/etf_analyzer.db ]; then
             SIZE_MB=$(du -m data/etf_analyzer.db | cut -f1)
