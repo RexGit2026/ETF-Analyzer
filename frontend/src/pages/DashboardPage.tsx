@@ -123,7 +123,7 @@ export function DashboardPage({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard title="核心持股追蹤池" value={`${etfs.length}`} subtitle={`股票型 ${etfs.length - bondCount} / 債券型 ${bondCount}`} />
+        <StatCard title="追蹤中 ETF 總數" value={`${etfs.length}`} subtitle={`股票型 ${etfs.length - bondCount} / 債券型 ${bondCount}`} />
         <StatCard title="已同步持股快照" value={`${syncedCount} / ${etfs.length}`} subtitle={`具備多期比對：${multiSnapCount} 檔`} />
         <StatCard title="USD / TWD 匯率" value={fxInfo ? fxInfo.rate.toFixed(2) : '-'} subtitle={fxInfo ? `${fxInfo.rate_date} (${fxInfo.source})` : '尚未同步'} />
         <StatCard title="規模流向可拆解檔數" value={`${leaderboard?.total_tracked ?? 0}`} subtitle="涵蓋已累積 ≥2 日淨值/單位數標的" />
@@ -216,7 +216,7 @@ export function DashboardPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-              {filtered.slice(0, 400).map((e) => (
+              {filtered.slice(0, 1000).map((e) => (
                 <tr key={e.id} className="hover:bg-slate-50 dark:hover:bg-slate-900/50 transition">
                   <td className="px-4 py-2.5">
                     <button onClick={() => onOpenDetail(e.id)} className="text-left group">

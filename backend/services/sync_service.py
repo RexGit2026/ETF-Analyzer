@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from backend.adapters.base import SnapshotResult
@@ -20,6 +21,9 @@ from backend.services.market_data import (
 logger = logging.getLogger(__name__)
 
 _sync_lock = threading.Lock()
+_db_write_lock = threading.Lock()
+_status_lock = threading.Lock()
+SYNC_WORKERS = 6
 SYNC_STATUS: dict[str, Any] = {
     "running": False,
     "started_at": None,
@@ -172,18 +176,18 @@ def run_sync(
             except Exception as exc:
                 logger.warning("Bulk TW ETF metrics fetch failed: %s", exc)
 
-        # 2) Fetch holdings per ETF with multi-tier fallback
+        # 2) Fetch holdings concurrently per ETF with multi-tier fallback
         results: list[dict[str, Any]] = []
         us_holding_tickers: list[str] = []
+        completed_cnt = 0
 
-        for idx, etf in enumerate(etf_rows):
+        def _sync_single(etf: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             sym = etf["symbol"]
             eid = int(etf["id"])
             t_start = now_iso()
-            SYNC_STATUS["current_symbol"] = sym
+            tickers_found: list[str] = []
             try:
                 snap, trace = fetch_latest_with_fallback(etf, settings)
-                # Align TW snapshot aum/nav with TWSE MIS when available
                 if etf["market"] == "TW" and sym in tw_metrics_map:
                     m = tw_metrics_map[sym]
                     if snap.aum_native is None:
@@ -191,37 +195,59 @@ def run_sync(
                     if snap.nav_native is None:
                         snap.nav_native = m.nav
 
-                with db_session() as conn:
-                    rows_saved = save_snapshot(conn, eid, snap)
-                    alerts_created = evaluate_alerts_for_etf(conn, eid)
-                    msg = f"date={snap.as_of_date}, alerts={alerts_created}"
-                    if trace:
-                        msg += f" | fallback_from: {'; '.join(trace)}"
-                    _log_sync(conn, t_start, trigger_type, sym, snap.source_name, "OK", rows_saved, msg)
+                with _db_write_lock:
+                    with db_session() as conn:
+                        rows_saved = save_snapshot(conn, eid, snap)
+                        alerts_created = evaluate_alerts_for_etf(conn, eid)
+                        msg = f"date={snap.as_of_date}, alerts={alerts_created}"
+                        if trace:
+                            msg += f" | fallback_from: {'; '.join(trace)}"
+                        _log_sync(conn, t_start, trigger_type, sym, snap.source_name, "OK", rows_saved, msg)
 
                 if etf["market"] == "US":
                     for h in snap.holdings[:40]:
                         if h.holding_type == "EQUITY" and h.ticker:
-                            us_holding_tickers.append(h.ticker)
+                            tickers_found.append(h.ticker)
 
-                item_res = {
+                return {
                     "symbol": sym,
                     "status": "OK",
                     "as_of_date": snap.as_of_date,
                     "source": snap.source_name,
                     "rows": rows_saved,
                     "alerts": alerts_created,
-                }
+                }, tickers_found
             except Exception as exc:
                 err_msg = str(exc)
-                logger.warning("Sync failed for %s: %s", sym, err_msg)
-                with db_session() as conn:
-                    _log_sync(conn, t_start, trigger_type, sym, None, "ERROR", 0, err_msg)
-                item_res = {"symbol": sym, "status": "ERROR", "error": err_msg}
+                # Leveraged / inverse / commodity / futures ETFs often have no equity/bond table on free portals
+                is_expected_empty = (
+                    etf["market"] == "TW"
+                    and (
+                        sym.endswith(("L", "R", "U"))
+                        or any(k in str(etf.get("name", "")) for k in ("正2", "反1", "反2", "原油", "黃金", "白銀", "黃豆", "銅", "期貨"))
+                    )
+                    and ("no holdings" in err_msg.lower() or "0 holdings" in err_msg.lower() or "returned no" in err_msg.lower())
+                )
+                status_label = "SKIPPED" if is_expected_empty else "ERROR"
+                logger.info("Sync %s for %s: %s", status_label, sym, err_msg)
+                with _db_write_lock:
+                    with db_session() as conn:
+                        _log_sync(conn, t_start, trigger_type, sym, None, status_label, 0, err_msg)
+                return {"symbol": sym, "status": status_label, "error": err_msg}, tickers_found
 
-            results.append(item_res)
-            SYNC_STATUS["completed"] = idx + 1
-            SYNC_STATUS["results"] = results
+        worker_count = min(SYNC_WORKERS, max(1, len(etf_rows)))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = {pool.submit(_sync_single, etf): etf["symbol"] for etf in etf_rows}
+            for fut in as_completed(futures):
+                sym_done = futures[fut]
+                item_res, t_found = fut.result()
+                with _status_lock:
+                    completed_cnt += 1
+                    results.append(item_res)
+                    us_holding_tickers.extend(t_found)
+                    SYNC_STATUS["current_symbol"] = sym_done
+                    SYNC_STATUS["completed"] = completed_cnt
+                    SYNC_STATUS["results"] = list(results)
 
         # 3) Market data: FX rate, TWSE/TPEx prices, US yfinance prices & metrics
         if include_market_data:
@@ -252,6 +278,7 @@ def run_sync(
             "started": True,
             "completed": len(results),
             "ok_count": sum(1 for r in results if r["status"] == "OK"),
+            "skipped_count": sum(1 for r in results if r["status"] == "SKIPPED"),
             "error_count": sum(1 for r in results if r["status"] == "ERROR"),
             "results": results,
         }
@@ -295,19 +322,28 @@ def sync_tw_market_catalog() -> dict[str, Any]:
     with db_session() as conn:
         for sym, entry in catalog.items():
             inferred_adapter = "tw_yuanta" if entry.name.startswith("元大") else "tw_moneydj"
-            row = conn.execute("SELECT id, adapter_key FROM etfs WHERE symbol = ?", (sym,)).fetchone()
+            adapter_cfg = "{}"
+            if sym == "00981A":
+                inferred_adapter = "tw_ezmoney"
+                adapter_cfg = '{"fund_code": "49YTW"}'
+            row = conn.execute("SELECT id, adapter_key, track_holdings FROM etfs WHERE symbol = ?", (sym,)).fetchone()
             if row:
                 eid = int(row["id"])
-                if inferred_adapter == "tw_yuanta" and row["adapter_key"] == "tw_moneydj":
-                    conn.execute("UPDATE etfs SET adapter_key = 'tw_yuanta' WHERE id = ?", (eid,))
+                if inferred_adapter in ("tw_yuanta", "tw_ezmoney") and row["adapter_key"] == "tw_moneydj":
+                    conn.execute(
+                        "UPDATE etfs SET adapter_key = ?, adapter_config_json = ?, track_holdings = 1 WHERE id = ?",
+                        (inferred_adapter, adapter_cfg, eid),
+                    )
+                elif not row["track_holdings"]:
+                    conn.execute("UPDATE etfs SET track_holdings = 1 WHERE id = ?", (eid,))
             else:
                 cur = conn.execute(
                     """
                     INSERT INTO etfs
                         (symbol, market, asset_class, name, issuer, currency, adapter_key, adapter_config_json, update_cadence, is_active, track_holdings, created_at)
-                    VALUES (?, 'TW', ?, ?, ?, 'TWD', ?, '{}', 'DAILY', 1, 0, ?)
+                    VALUES (?, 'TW', ?, ?, ?, 'TWD', ?, ?, 'DAILY', 1, 1, ?)
                     """,
-                    (sym, entry.asset_class, entry.name, entry.issuer, inferred_adapter, now_iso()),
+                    (sym, entry.asset_class, entry.name, entry.issuer, inferred_adapter, adapter_cfg, now_iso()),
                 )
                 eid = int(cur.lastrowid)
                 inserted += 1

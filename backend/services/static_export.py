@@ -15,7 +15,7 @@ from backend.services.analytics import (
 from backend.services.market_data import get_effective_fx_rate, get_latest_price_map
 
 
-def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 30, db_path: Path | str | None = None) -> dict[str, Any]:
+def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, db_path: Path | str | None = None) -> dict[str, Any]:
     """Export compact static JSON dataset so GitHub Pages can run full client-side analysis with zero backend."""
     target = Path(out_dir)
     etfs_dir = target / "etfs"

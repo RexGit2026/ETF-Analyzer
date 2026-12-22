@@ -201,6 +201,8 @@ def init_db(db_path: Path | str | None = None, seed: bool = True) -> None:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(etfs)").fetchall()}
         if "track_holdings" not in cols:
             conn.execute("ALTER TABLE etfs ADD COLUMN track_holdings INTEGER NOT NULL DEFAULT 1")
+        # Enable full holdings tracking for all Taiwan ETFs
+        conn.execute("UPDATE etfs SET track_holdings = 1 WHERE market = 'TW' AND track_holdings = 0")
         if seed:
             _seed_defaults(conn)
 

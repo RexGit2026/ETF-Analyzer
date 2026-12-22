@@ -20,6 +20,7 @@ concurrency:
 jobs:
   sync-and-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -46,7 +47,7 @@ jobs:
 
       - name: Export static JSON bundle for GitHub Pages
         run: |
-          python -m backend.cli export-static --out frontend/public/static-data --max-snapshots 30
+          python -m backend.cli export-static --out frontend/public/static-data --max-snapshots 20
 
       - name: Commit accumulated SQLite history back to repository
         run: |

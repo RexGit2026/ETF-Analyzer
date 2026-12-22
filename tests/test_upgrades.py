@@ -106,3 +106,45 @@ def test_asset_summary_and_static_export(tmp_path: Path, monkeypatch):
     assert (out_dir / "etfs.json").exists()
     data = json.loads((out_dir / "etfs" / f"{eid}.json").read_text(encoding="utf-8"))
     assert "2026-12-21" in data["holdings_by_date"]
+
+
+def test_sync_tw_market_catalog_enables_track_holdings(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "cat.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    import backend.services.sync_service as ss
+    from backend.adapters.base import EtfMetricRecord
+    from backend.adapters.tw_metrics import TwEtfCatalogEntry
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    fake_catalog = {
+        "00870B": TwEtfCatalogEntry(
+            symbol="00870B",
+            name="元大15年EM主權債",
+            asset_class="BOND",
+            issuer="元大",
+            metric=EtfMetricRecord(as_of_date="2026-12-22", nav=27.16, shares_outstanding=500000.0, aum_native=13580000.0, currency="TWD", source="test"),
+        ),
+        "00999X": TwEtfCatalogEntry(
+            symbol="00999X",
+            name="測試台股ETF",
+            asset_class="EQUITY",
+            issuer="測試",
+            metric=EtfMetricRecord(as_of_date="2026-12-22", nav=15.0, shares_outstanding=100000.0, aum_native=1500000.0, currency="TWD", source="test"),
+        ),
+    }
+    monkeypatch.setattr(ss, "fetch_tw_all_etf_catalog", lambda: fake_catalog)
+
+    res = ss.sync_tw_market_catalog()
+    assert res["total_tw_etfs"] == 2
+    assert res["new_added"] == 2
+
+    with db_session(db_file) as conn:
+        r1 = conn.execute("SELECT adapter_key, track_holdings FROM etfs WHERE symbol='00870B'").fetchone()
+        r2 = conn.execute("SELECT adapter_key, track_holdings FROM etfs WHERE symbol='00999X'").fetchone()
+        assert r1["adapter_key"] == "tw_yuanta" and r1["track_holdings"] == 1
+        assert r2["adapter_key"] == "tw_moneydj" and r2["track_holdings"] == 1
+
