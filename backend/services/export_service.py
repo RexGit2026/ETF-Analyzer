@@ -185,3 +185,80 @@ def export_portfolio_xlsx(result: dict[str, Any]) -> tuple[str, bytes]:
     out = io.BytesIO()
     wb.save(out)
     return "portfolio_lookthrough.xlsx", out.getvalue()
+
+
+def _cjk_display_len(val: Any) -> int:
+    s = str(val or "")
+    return sum(2 if ord(ch) > 127 else 1 for ch in s)
+
+
+def export_dashboard_xlsx(items: list[dict[str, Any]], group_name: str = "全部清單") -> tuple[str, bytes]:
+    import re
+    from datetime import datetime
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "ETF總覽清單"
+    headers = [
+        "代號", "名稱", "群組備註", "市場", "資產類型", "期貨/槓反", "發行商", "幣別",
+        "最新規模(原幣)", "最新規模(億元)", "淨值(NAV)", "折溢價(%)", "單日申贖流向(原幣)",
+        "成分檔數", "最新持股日期", "快照期數", "資料來源", "規模更新日",
+    ]
+    ws.append(headers)
+
+    for row_idx, item in enumerate(items, start=2):
+        sym = str(item.get("symbol") or "")
+        aum = item.get("latest_aum_native")
+        aum_yi = round(float(aum) / 1e8, 2) if isinstance(aum, (int, float)) else None
+        pd_pct = item.get("latest_premium_discount_pct")
+        pd_ratio = float(pd_pct) / 100.0 if isinstance(pd_pct, (int, float)) else None
+        flow = item.get("latest_daily_flow_native")
+        nav = item.get("latest_nav")
+
+        row_vals = [
+            sym,
+            str(item.get("name") or ""),
+            str(item.get("group_note") or ""),
+            str(item.get("market") or ""),
+            "債券型" if item.get("asset_class") == "BOND" else ("多重資產" if item.get("asset_class") == "MULTI" else "股票型"),
+            "是" if item.get("is_futures_or_leveraged") else "",
+            str(item.get("issuer") or ""),
+            str(item.get("currency") or ""),
+            float(aum) if isinstance(aum, (int, float)) else None,
+            aum_yi,
+            float(nav) if isinstance(nav, (int, float)) else None,
+            pd_ratio,
+            float(flow) if isinstance(flow, (int, float)) else None,
+            int(item["total_holdings"]) if isinstance(item.get("total_holdings"), (int, float)) else None,
+            str(item.get("latest_date") or ""),
+            int(item["snapshot_count"]) if isinstance(item.get("snapshot_count"), (int, float)) else 0,
+            str(item.get("source_name") or ""),
+            str(item.get("latest_metrics_date") or ""),
+        ]
+        ws.append(row_vals)
+
+        # Preserve leading zeros (e.g. '0050') strictly as text
+        c_sym = ws.cell(row=row_idx, column=1)
+        c_sym.number_format = "@"
+        c_sym.data_type = "s"
+
+        ws.cell(row=row_idx, column=9).number_format = "#,##0"
+        ws.cell(row=row_idx, column=10).number_format = "#,##0.00"
+        ws.cell(row=row_idx, column=11).number_format = "#,##0.00"
+        ws.cell(row=row_idx, column=12).number_format = "0.00%"
+        ws.cell(row=row_idx, column=13).number_format = "#,##0"
+        ws.cell(row=row_idx, column=14).number_format = "#,##0"
+        ws.cell(row=row_idx, column=16).number_format = "#,##0"
+
+    _style_header(ws, len(headers))
+    ws.auto_filter.ref = ws.dimensions
+
+    for col_cells in ws.columns:
+        max_len = max(_cjk_display_len(c.value) for c in col_cells[:200])
+        ws.column_dimensions[col_cells[0].column_letter].width = min(max(max_len + 3, 10), 42)
+
+    safe_group = re.sub(r'[\\/:*?"<>|\s]+', "_", (group_name or "全部清單").strip()) or "全部清單"
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    out = io.BytesIO()
+    wb.save(out)
+    return f"ETF總覽_{safe_group}_{date_str}.xlsx", out.getvalue()

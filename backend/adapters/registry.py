@@ -15,6 +15,7 @@ from backend.adapters.tw_issuers import (
     YuantaEtfAdapter,
 )
 from backend.adapters.tw_moneydj import MoneyDJAdapter
+from backend.adapters.tw_wantgoo import WantGooAdapter
 from backend.adapters.us_api_optional import EodhdOptionalAdapter, FmpOptionalAdapter
 from backend.adapters.us_ark import ArkAdapter
 from backend.adapters.us_invesco import InvescoAdapter
@@ -34,6 +35,7 @@ ADAPTER_MAP: dict[str, BaseHoldingAdapter] = {
     "tw_capital": CapitalEtfAdapter(),
     "tw_fubon": FubonEtfAdapter(),
     "tw_fhtrust": FhTrustEtfAdapter(),
+    "tw_wantgoo": WantGooAdapter(),
     "tw_moneydj": MoneyDJAdapter(),
     "tw_fugle": FugleOptionalAdapter(),
     "tw_finmind": FinMindOptionalAdapter(),
@@ -71,8 +73,10 @@ def build_adapter_chain(etf_dict: dict[str, Any], settings: dict[str, str]) -> l
     if market == "TW":
         if settings.get("fugle_api_key"):
             chain_keys.append("tw_fugle")
-        if primary_key in ADAPTER_MAP and primary_key not in chain_keys:
+        if primary_key in ("tw_yuanta", "tw_ezmoney") and primary_key not in chain_keys:
             chain_keys.append(primary_key)
+        if "tw_wantgoo" not in chain_keys:
+            chain_keys.append("tw_wantgoo")
         if "tw_moneydj" not in chain_keys:
             chain_keys.append("tw_moneydj")
         if settings.get("finmind_api_key") and "tw_finmind" not in chain_keys:

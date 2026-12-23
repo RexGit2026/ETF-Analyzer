@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _sync_lock = threading.Lock()
 _db_write_lock = threading.Lock()
 _status_lock = threading.Lock()
-SYNC_WORKERS = 6
+SYNC_WORKERS = 4
 SYNC_STATUS: dict[str, Any] = {
     "running": False,
     "started_at": None,
@@ -39,7 +39,12 @@ SYNC_STATUS: dict[str, Any] = {
 }
 
 
-def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -> int:
+def save_snapshot(
+    conn: sqlite3.Connection,
+    etf_id: int,
+    snap: SnapshotResult,
+    tw_name_map: dict[str, str] | None = None,
+) -> int:
     """Persist a SnapshotResult into snapshots, holdings and optional etf_daily_metrics."""
     ts = now_iso()
     total_w = snap.total_weight_pct
@@ -48,14 +53,17 @@ def save_snapshot(conn: sqlite3.Connection, etf_id: int, snap: SnapshotResult) -
 
     etf_meta = conn.execute("SELECT market FROM etfs WHERE id=?", (etf_id,)).fetchone()
     is_tw = bool(etf_meta and etf_meta["market"] == "TW")
-    tw_name_map = load_tw_name_to_ticker_map(conn) if is_tw else {}
+    need_name_map = is_tw and any(h.holding_type == "EQUITY" and not h.ticker for h in snap.holdings)
+    if need_name_map and tw_name_map is None:
+        tw_name_map = load_tw_name_to_ticker_map(conn)
+    lookup_map = tw_name_map or {}
 
     resolved_holdings = []
     for h in snap.holdings:
         ticker = h.ticker
         ckey = h.constituent_key
         if is_tw and h.holding_type == "EQUITY" and not ticker:
-            code = tw_name_map.get(normalize_tw_stock_name(h.name))
+            code = lookup_map.get(normalize_tw_stock_name(h.name))
             if code:
                 ticker = code
                 ckey = f"TW:{code}"
@@ -182,6 +190,7 @@ def run_sync(
 
         # 1) Bulk fetch TW official metrics + ensure TW stock name->ticker directory exists before saving MoneyDJ rows
         tw_metrics_map = {}
+        cached_tw_name_map: dict[str, str] | None = None
         if has_tw:
             SYNC_STATUS["current_symbol"] = "TWSE_ETF_METRICS"
             try:
@@ -194,6 +203,7 @@ def run_sync(
                     dir_cnt = conn.execute("SELECT COUNT(*) FROM tw_stock_directory").fetchone()[0]
                     if dir_cnt < 100:
                         sync_tw_prices(conn)
+                    cached_tw_name_map = load_tw_name_to_ticker_map(conn)
             except Exception as exc:
                 logger.warning("Bulk TW ETF metrics fetch failed: %s", exc)
 
@@ -218,7 +228,7 @@ def run_sync(
 
                 with _db_write_lock:
                     with db_session() as conn:
-                        rows_saved = save_snapshot(conn, eid, snap)
+                        rows_saved = save_snapshot(conn, eid, snap, tw_name_map=cached_tw_name_map)
                         alerts_created = evaluate_alerts_for_etf(conn, eid)
                         msg = f"date={snap.as_of_date}, alerts={alerts_created}"
                         if trace:
@@ -355,7 +365,7 @@ def sync_tw_market_catalog() -> dict[str, Any]:
             "009811": "50YTW",
         }
         for sym, entry in catalog.items():
-            inferred_adapter = "tw_yuanta" if entry.name.startswith("元大") else "tw_moneydj"
+            inferred_adapter = "tw_yuanta" if "元大" in entry.name else "tw_moneydj"
             adapter_cfg = "{}"
             if sym in ezmoney_codes:
                 inferred_adapter = "tw_ezmoney"

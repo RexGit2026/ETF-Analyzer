@@ -9,6 +9,10 @@ import type {
   WatchlistGroup,
 } from '../types'
 import {
+  downloadDashboardXlsxClient,
+  downloadPortfolioXlsxClient,
+} from '../utils/exportExcel'
+import {
   computeStaticAumAttribution,
   computeStaticBreakdown,
   computeStaticDiff,
@@ -139,9 +143,50 @@ export const api = {
     return req<any>(`/api/analysis/resonance?market=${market}&lookback_days=${lookbackDays}`)
   },
 
-  getPortfolio: async () => (IS_STATIC_MODE ? [] : req<any[]>('/api/portfolio')),
-  savePortfolio: (items: PortfolioItemInput[]) =>
-    req<any>('/api/portfolio', { method: 'PUT', body: JSON.stringify({ portfolio_name: 'default', items }) }),
+  getPortfolioNames: async (): Promise<Array<{ portfolio_name: string; item_count: number }>> => {
+    if (IS_STATIC_MODE) {
+      try {
+        const raw = localStorage.getItem('etf_portfolios_v1')
+        const map = raw ? JSON.parse(raw) : {}
+        return Object.keys(map).sort().map((k) => ({ portfolio_name: k, item_count: (map[k] || []).length }))
+      } catch {
+        return []
+      }
+    }
+    return req<Array<{ portfolio_name: string; item_count: number }>>('/api/portfolio/names')
+  },
+  getPortfolio: async (portfolioName = 'default') => {
+    if (IS_STATIC_MODE) {
+      try {
+        const raw = localStorage.getItem('etf_portfolios_v1')
+        const map = raw ? JSON.parse(raw) : {}
+        return (map[portfolioName] || []) as any[]
+      } catch {
+        return []
+      }
+    }
+    return req<any[]>(`/api/portfolio?portfolio_name=${encodeURIComponent(portfolioName)}`)
+  },
+  savePortfolio: async (items: PortfolioItemInput[], portfolioName = 'default') => {
+    if (IS_STATIC_MODE) {
+      const raw = localStorage.getItem('etf_portfolios_v1')
+      const map = raw ? JSON.parse(raw) : {}
+      map[portfolioName] = items
+      localStorage.setItem('etf_portfolios_v1', JSON.stringify(map))
+      return { saved: true, portfolio_name: portfolioName, count: items.length }
+    }
+    return req<any>('/api/portfolio', { method: 'PUT', body: JSON.stringify({ portfolio_name: portfolioName, items }) })
+  },
+  deletePortfolio: async (portfolioName: string) => {
+    if (IS_STATIC_MODE) {
+      const raw = localStorage.getItem('etf_portfolios_v1')
+      const map = raw ? JSON.parse(raw) : {}
+      delete map[portfolioName]
+      localStorage.setItem('etf_portfolios_v1', JSON.stringify(map))
+      return { deleted: true, portfolio_name: portfolioName }
+    }
+    return req<any>(`/api/portfolio?portfolio_name=${encodeURIComponent(portfolioName)}`, { method: 'DELETE' })
+  },
   runLookthrough: (items: PortfolioItemInput[], displayCurrency: 'TWD' | 'USD' = 'TWD', excludeCash = false) =>
     IS_STATIC_MODE
       ? computeStaticPortfolioLookthrough(items, displayCurrency, excludeCash)
@@ -220,7 +265,43 @@ export const api = {
     return `/api/export/etf/${etfId}?${sp.toString()}`
   },
   exportDiffCsvClient: (diff: EtfDiffResponse) => downloadDiffAsCsv(diff),
-  downloadPortfolioXlsx: async (items: PortfolioItemInput[], displayCurrency: 'TWD' | 'USD', excludeCash: boolean) => {
+  downloadDashboardXlsx: async (items: EtfItem[], noteMap: Map<string, string>, groupName = '全部清單') => {
+    if (IS_STATIC_MODE) {
+      downloadDashboardXlsxClient(items, noteMap, groupName)
+      return
+    }
+    const payload = {
+      group_name: groupName,
+      items: items.map((e) => ({ ...e, group_note: noteMap.get(String(e.symbol || '').toUpperCase()) || '' })),
+    }
+    const res = await fetch('/api/export/dashboard', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) throw new Error('匯出 Excel 失敗')
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    const dt = new Date().toISOString().slice(0, 10)
+    const safeName = (groupName || '全部清單').replace(/[\\/:*?"<>|\s]+/g, '_')
+    a.download = `ETF總覽_${safeName}_${dt}.xlsx`
+    a.click()
+    URL.revokeObjectURL(url)
+  },
+  downloadPortfolioXlsx: async (
+    items: PortfolioItemInput[],
+    displayCurrency: 'TWD' | 'USD',
+    excludeCash: boolean,
+    portfolioName = 'default',
+    lookthroughFallback?: any,
+  ) => {
+    if (IS_STATIC_MODE) {
+      const res = lookthroughFallback || (await computeStaticPortfolioLookthrough(items, displayCurrency, excludeCash))
+      downloadPortfolioXlsxClient(res, portfolioName)
+      return
+    }
     const res = await fetch('/api/export/portfolio', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -231,7 +312,7 @@ export const api = {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = 'portfolio_lookthrough.xlsx'
+    a.download = `portfolio_${portfolioName}.xlsx`
     a.click()
     URL.revokeObjectURL(url)
   },

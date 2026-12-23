@@ -7,9 +7,14 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from backend.database import db_session
-from backend.models import PortfolioLookthroughRequest
+from backend.models import DashboardExportRequest, PortfolioLookthroughRequest
 from backend.services.analytics import compute_portfolio_lookthrough
-from backend.services.export_service import export_etf_csv, export_etf_xlsx, export_portfolio_xlsx
+from backend.services.export_service import (
+    export_dashboard_xlsx,
+    export_etf_csv,
+    export_etf_xlsx,
+    export_portfolio_xlsx,
+)
 
 router = APIRouter(prefix="/api/export", tags=["export"])
 
@@ -49,6 +54,16 @@ def export_portfolio(body: PortfolioLookthroughRequest) -> StreamingResponse:
             exclude_cash=body.exclude_cash,
         )
         filename, data = export_portfolio_xlsx(result)
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@router.post("/dashboard")
+def export_dashboard(body: DashboardExportRequest) -> StreamingResponse:
+    filename, data = export_dashboard_xlsx(body.items, group_name=body.group_name)
     return StreamingResponse(
         io.BytesIO(data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

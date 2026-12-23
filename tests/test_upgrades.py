@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.adapters.tw_ezmoney import EzMoneyAdapter
 from backend.adapters.tw_issuers import YuantaEtfAdapter
 from backend.adapters.tw_moneydj import MoneyDJAdapter
@@ -268,6 +270,170 @@ def test_reverse_lookup_no_bond_cusip_false_positive(tmp_path: Path, monkeypatch
         by_bbg = compute_reverse_lookup(conn, "NVDA")
         assert by_bbg["total"] == 1
         assert by_bbg["matches"][0]["constituent_key"] == "TW:NVDA US"
+
+
+def test_wantgoo_parser_stocks_bonds_futures_and_metrics():
+    from backend.adapters.tw_wantgoo import WantGooAdapter
+
+    adapter = WantGooAdapter()
+    # 2026-12-23 00:00:00 UTC+8 -> 1797955200000 ms
+    sample_eq = {
+        "date": 1797955200000,
+        "nav": {"navPerUnit": 27.43, "outstandingUnits": 20800790000, "totalNetAssets": 570661775539.0},
+        "stockHoldings": [
+            {"seq": 1, "stockCode": "2382", "stockName": "廣達", "shares": 186180000, "weight": 9.45},
+            {"seq": 2, "stockCode": "2330", "stockName": "台積電", "shares": 1000000, "weight": 3.12},
+        ],
+        "futuresPositions": [
+            {"seq": 1, "contractCode": "TX", "contracts": 1714, "targetName": "台股期貨", "weight": 2.24},
+        ],
+        "otherAssets": [
+            {"seq": 1, "assetType": "現金", "amount": 6456446111.0, "currency": "TWD"},
+        ],
+    }
+    res_eq = adapter.parse_json(sample_eq, "00878", "EQUITY")
+    assert res_eq.as_of_date == "2026-12-23"
+    assert res_eq.source_name == "wantgoo_daily"
+    assert res_eq.metrics is not None and res_eq.metrics.nav == pytest.approx(27.43)
+    assert res_eq.metrics.shares_outstanding == pytest.approx(20800790000)
+    by_key = {h.constituent_key: h for h in res_eq.holdings}
+    assert by_key["TW:2382"].shares == pytest.approx(186180000)
+    assert by_key["DERIV:TX"].holding_type == "DERIVATIVE"
+    assert by_key["CASH:TWD"].holding_type == "CASH"
+
+    sample_bnd = {
+        "date": 1797868800000,
+        "nav": {"navPerUnit": 27.3308, "outstandingUnits": 3757380380, "totalNetAssets": 102692067796.0},
+        "bondHoldings": [
+            {
+                "seq": 1, "couponRate": 5.125, "currency": None, "marketValue": 147724599.0,
+                "weight": 4.74, "expiryDate": 2733494400000, "isin": "BBG02444V9L9",
+                "issuerName": "US TREASURY N/B", "units": 151428000,
+            },
+        ],
+    }
+    res_bnd = adapter.parse_json(sample_bnd, "00687B", "BOND")
+    assert res_bnd.as_of_date == "2026-12-22"
+    b = res_bnd.holdings[0]
+    assert b.holding_type == "BOND" and b.isin_or_cusip == "BBG02444V9L9"
+    assert b.coupon_rate == pytest.approx(5.125) and b.par_value == pytest.approx(151428000)
+    assert b.maturity_date is not None
+
+
+def test_dashboard_xlsx_export():
+    import io
+    import openpyxl
+    from backend.services.export_service import export_dashboard_xlsx
+
+    items = [
+        {
+            "symbol": "0050", "name": "元大台灣50", "group_note": "核心", "market": "TW",
+            "asset_class": "EQUITY", "is_futures_or_leveraged": False, "issuer": "元大投信",
+            "currency": "TWD", "latest_aum_native": 245820600000, "latest_nav": 90.53,
+            "latest_premium_discount_pct": 0.09, "latest_daily_flow_native": -4934000000,
+            "total_holdings": 52, "latest_date": "2026-12-23", "snapshot_count": 4,
+            "source_name": "yuanta_nuxt_daily", "latest_metrics_date": "2026-12-23",
+        }
+    ]
+    fname, raw = export_dashboard_xlsx(items, group_name="核心清單")
+    assert fname.endswith(".xlsx")
+    wb = openpyxl.load_workbook(io.BytesIO(raw))
+    ws = wb["ETF總覽清單"]
+    assert ws.cell(row=2, column=1).value == "0050"
+    assert ws.cell(row=2, column=1).number_format == "@"
+    assert ws.cell(row=2, column=13).value == -4934000000
+    assert ws.cell(row=2, column=12).value == pytest.approx(0.0009)
+
+
+def test_reverse_lookup_total_shares_and_issued_pct(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "own.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import EtfMetricRecord, HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_reverse_lookup
+    from backend.services.market_data import upsert_etf_metric
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        conn.execute(
+            "INSERT INTO tw_stock_directory (ticker, name, norm_name, market, issued_shares, updated_at) "
+            "VALUES ('3036', '文曄', '文曄', 'TWSE', 1000000000, '2026-12-23')"
+        )
+        conn.execute(
+            "INSERT INTO market_prices (constituent_key, price_date, close_price, currency, source) "
+            "VALUES ('TW:3036', '2026-12-23', 100.0, 'TWD', 'test')"
+        )
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_0056 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0056'").fetchone()["id"])
+
+        # Exact holding: 5,000,000 shares (0.5%)
+        save_snapshot(conn, id_0050, SnapshotResult(
+            as_of_date="2026-12-23", source_name="wantgoo_daily",
+            holdings=[HoldingRecord("TW:3036", "EQUITY", "文曄", 1.0, ticker="3036", shares=5_000_000.0)],
+        ))
+        # MoneyDJ holding without shares: AUM=1B * 0.2% / 100 = 20,000 shares estimated (0.002%)
+        save_snapshot(conn, id_0056, SnapshotResult(
+            as_of_date="2026-11-30", source_name="moneydj_basic0007a",
+            holdings=[HoldingRecord("TW:3036", "EQUITY", "文曄", 0.2, ticker="3036", shares=None)],
+        ))
+        upsert_etf_metric(conn, id_0056, EtfMetricRecord(
+            as_of_date="2026-12-23", aum_native=1_000_000_000.0, currency="TWD", source="twse_mis_all_etf"
+        ))
+
+        res = compute_reverse_lookup(conn, "文曄")
+        s = res["summary"]
+        assert s is not None
+        assert s["issued_shares"] == pytest.approx(1_000_000_000.0)
+        assert s["exact_etf_count"] == 1 and s["estimated_etf_count"] == 1
+        assert s["total_exact_shares"] == pytest.approx(5_000_000.0)
+        assert s["total_combined_shares"] == pytest.approx(5_020_000.0)
+        assert s["exact_pct_of_issued"] == pytest.approx(0.5)
+        assert s["combined_pct_of_issued"] == pytest.approx(0.502)
+
+
+def test_multi_portfolio_crud(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "pf.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_qqq = int(conn.execute("SELECT id FROM etfs WHERE symbol='QQQ'").fetchone()["id"])
+
+    with TestClient(app) as client:
+        r1 = client.put("/api/portfolio", json={
+            "portfolio_name": "退休領息組",
+            "items": [{"etf_id": id_0050, "input_mode": "WEIGHT", "weight_pct": 100, "amount_native": 0, "currency": "TWD"}],
+        })
+        assert r1.status_code == 200
+        r2 = client.put("/api/portfolio", json={
+            "portfolio_name": "成長股債組",
+            "items": [
+                {"etf_id": id_0050, "input_mode": "WEIGHT", "weight_pct": 50, "amount_native": 0, "currency": "TWD"},
+                {"etf_id": id_qqq, "input_mode": "WEIGHT", "weight_pct": 50, "amount_native": 0, "currency": "USD"},
+            ],
+        })
+        assert r2.status_code == 200
+
+        names = client.get("/api/portfolio/names").json()
+        assert {x["portfolio_name"]: x["item_count"] for x in names} == {"退休領息組": 1, "成長股債組": 2}
+
+        loaded = client.get("/api/portfolio?portfolio_name=成長股債組").json()
+        assert len(loaded) == 2
+
+        dres = client.delete("/api/portfolio?portfolio_name=退休領息組")
+        assert dres.status_code == 200
+        names_after = client.get("/api/portfolio/names").json()
+        assert [x["portfolio_name"] for x in names_after] == ["成長股債組"]
 
 
 

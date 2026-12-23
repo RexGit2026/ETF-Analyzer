@@ -1,66 +1,106 @@
 import React, { useEffect, useState } from 'react'
-import { Download, Plus, Trash2 } from 'lucide-react'
+import { Download, FolderInput, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
+import { EtfSearchSelect } from '../components/EtfSearchSelect'
+import { EtfSelectorPanel } from '../components/EtfSelectorPanel'
 import { OverlapHeatmapChart, SimpleBarChart, SimplePieChart } from '../components/charts/AnalysisCharts'
 import { formatCompactCurrency } from '../utils/format'
-import type { EtfItem, PortfolioItemInput } from '../types'
+import type { EtfItem, PortfolioItemInput, WatchlistGroup } from '../types'
 
 export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate: number }) {
   const [tab, setTab] = useState<'overlap' | 'portfolio'>('overlap')
+  const [groups, setGroups] = useState<WatchlistGroup[]>([])
 
   // Overlap state
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [overlapRes, setOverlapRes] = useState<any>(null)
   const [activePair, setActivePair] = useState<any>(null)
 
-  // Portfolio state
+  // Multi-portfolio state
+  const [portfolioNames, setPortfolioNames] = useState<Array<{ portfolio_name: string; item_count: number }>>([])
+  const [activePfName, setActivePfName] = useState<string>('default')
   const [items, setItems] = useState<PortfolioItemInput[]>([])
   const [displayCcy, setDisplayCcy] = useState<'TWD' | 'USD'>('TWD')
   const [excludeCash, setExcludeCash] = useState(false)
   const [lookthrough, setLookthrough] = useState<any>(null)
   const [pfMsg, setPfMsg] = useState('')
+  const [importGroupId, setImportGroupId] = useState('')
+
+  const showPfMsg = (msg: string) => {
+    setPfMsg(msg)
+    setTimeout(() => setPfMsg(''), 3000)
+  }
+
+  const loadPortfolioNames = async () => {
+    const names = await api.getPortfolioNames().catch(() => [])
+    setPortfolioNames(names)
+    return names
+  }
+
+  const loadPortfolioByName = async (name: string) => {
+    setActivePfName(name)
+    const saved = await api.getPortfolio(name).catch(() => [])
+    if (saved.length > 0) {
+      setItems(
+        saved.map((s) => ({
+          etf_id: s.etf_id,
+          input_mode: s.input_mode,
+          weight_pct: s.weight_pct,
+          amount_native: s.amount_native,
+          currency: s.currency,
+        })),
+      )
+    } else if (etfs.length >= 2 && name === 'default') {
+      const e1 = etfs.find((x) => x.symbol === '0050') || etfs[0]
+      const e2 = etfs.find((x) => x.symbol === 'QQQ') || etfs[1]
+      setItems([
+        { etf_id: e1.id, input_mode: 'AMOUNT', weight_pct: 50, amount_native: 500000, currency: e1.currency },
+        { etf_id: e2.id, input_mode: 'AMOUNT', weight_pct: 50, amount_native: 15000, currency: e2.currency },
+      ])
+    } else {
+      setItems([])
+    }
+  }
 
   useEffect(() => {
+    api.getWatchlists().then((r) => setGroups(r.groups || [])).catch(() => {})
     const withData = etfs.filter((e) => e.snapshot_count > 0)
     if (selectedIds.length === 0 && withData.length >= 2) {
-      setSelectedIds(withData.slice(0, 5).map((e) => e.id))
+      const preferred = ['0056', '00878', '00919', '00940', '00713']
+        .map((s) => withData.find((e) => e.symbol === s)?.id)
+        .filter((x): x is number => typeof x === 'number')
+      setSelectedIds(preferred.length >= 2 ? preferred : withData.slice(0, 5).map((e) => e.id))
     }
-    api.getPortfolio().then((saved) => {
-      if (saved.length > 0) {
-        setItems(
-          saved.map((s) => ({
-            etf_id: s.etf_id,
-            input_mode: s.input_mode,
-            weight_pct: s.weight_pct,
-            amount_native: s.amount_native,
-            currency: s.currency,
-          })),
-        )
-      } else if (etfs.length >= 2) {
-        const e1 = etfs.find((x) => x.symbol === '0050') || etfs[0]
-        const e2 = etfs.find((x) => x.symbol === 'QQQ') || etfs[1]
-        setItems([
-          { etf_id: e1.id, input_mode: 'AMOUNT', weight_pct: 50, amount_native: 500000, currency: e1.currency },
-          { etf_id: e2.id, input_mode: 'AMOUNT', weight_pct: 50, amount_native: 15000, currency: e2.currency },
-        ])
-      }
-    }).catch(() => {})
+    loadPortfolioNames().then((names) => {
+      const initial = names.some((n) => n.portfolio_name === activePfName)
+        ? activePfName
+        : (names[0]?.portfolio_name || 'default')
+      loadPortfolioByName(initial)
+    })
   }, [etfs.length])
 
   const runOverlap = async () => {
-    if (selectedIds.length < 2) return
+    if (selectedIds.length < 2) {
+      setOverlapRes(null)
+      setActivePair(null)
+      return
+    }
     const res = await api.getOverlap(selectedIds, true)
     setOverlapRes(res)
     setActivePair(res.pairs?.[0] || null)
   }
 
   useEffect(() => {
-    if (tab === 'overlap' && selectedIds.length >= 2) runOverlap()
+    if (tab === 'overlap') runOverlap()
   }, [tab, selectedIds])
 
-  const calcPortfolio = async () => {
-    if (items.length === 0) return
-    const res = await api.runLookthrough(items, displayCcy, excludeCash)
+  const calcPortfolio = async (targetItems?: PortfolioItemInput[]) => {
+    const list = targetItems ?? items
+    if (list.length === 0) {
+      setLookthrough(null)
+      return
+    }
+    const res = await api.runLookthrough(list, displayCcy, excludeCash)
     setLookthrough(res)
   }
 
@@ -68,25 +108,86 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
     if (tab === 'portfolio' && items.length > 0) calcPortfolio()
   }, [tab, displayCcy, excludeCash])
 
-  const toggleEtf = (id: number) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  const handleSendToPortfolio = (ids: number[]) => {
+    if (ids.length === 0) return
+    const eqW = Number((100 / ids.length).toFixed(2))
+    const nextItems: PortfolioItemInput[] = ids
+      .map((id) => etfs.find((e) => e.id === id))
+      .filter((e): e is EtfItem => Boolean(e))
+      .map((e) => ({
+        etf_id: e.id,
+        input_mode: 'WEIGHT',
+        weight_pct: eqW,
+        amount_native: 0,
+        currency: e.currency,
+      }))
+    setItems(nextItems)
+    setTab('portfolio')
+    calcPortfolio(nextItems)
+    showPfMsg(`已從重疊度帶入 ${nextItems.length} 檔（均分權重 ${eqW}%）`)
+  }
+
+  const handleImportGroup = (gid: string) => {
+    setImportGroupId('')
+    const g = groups.find((x) => x.id === gid)
+    if (!g) return
+    const matched = g.items
+      .map((it) => etfs.find((e) => e.symbol.toUpperCase() === it.symbol.toUpperCase()))
+      .filter((e): e is EtfItem => Boolean(e))
+    if (matched.length === 0) {
+      showPfMsg(`群組「${g.name}」無可比對標的`)
+      return
+    }
+    const eqW = Number((100 / matched.length).toFixed(2))
+    const nextItems: PortfolioItemInput[] = matched.map((e) => ({
+      etf_id: e.id,
+      input_mode: 'WEIGHT',
+      weight_pct: eqW,
+      amount_native: 0,
+      currency: e.currency,
+    }))
+    setItems(nextItems)
+    calcPortfolio(nextItems)
+    showPfMsg(`已帶入群組「${g.name}」共 ${nextItems.length} 檔（均分 ${eqW}%）`)
   }
 
   const addPortfolioRow = () => {
-    if (!etfs[0]) return
-    setItems((prev) => [...prev, { etf_id: etfs[0].id, input_mode: 'AMOUNT', weight_pct: 0, amount_native: 100000, currency: etfs[0].currency }])
+    const first = etfs.find((e) => e.snapshot_count > 0) || etfs[0]
+    if (!first) return
+    setItems((prev) => [...prev, { etf_id: first.id, input_mode: 'AMOUNT', weight_pct: 0, amount_native: 100000, currency: first.currency }])
   }
 
   const updateRow = (idx: number, patch: Partial<PortfolioItemInput>) => {
     setItems((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
   }
 
-  const savePf = async () => {
-    await api.savePortfolio(items)
-    setPfMsg('投資組合已儲存至本機資料庫')
+  const savePf = async (targetName?: string) => {
+    const name = (targetName ?? activePfName).trim() || 'default'
+    await api.savePortfolio(items, name)
+    setActivePfName(name)
+    await loadPortfolioNames()
     await calcPortfolio()
-    setTimeout(() => setPfMsg(''), 3000)
+    showPfMsg(`組合「${name}」已儲存（${items.length} 檔）`)
   }
+
+  const savePfAs = async () => {
+    const name = prompt('請輸入新投資組合名稱（例如：退休領息組、成長股債組）：', '')
+    if (!name || !name.trim()) return
+    await savePf(name.trim())
+  }
+
+  const deletePf = async () => {
+    if (!confirm(`確定要刪除投資組合「${activePfName}」嗎？`)) return
+    await api.deletePortfolio(activePfName)
+    const names = await loadPortfolioNames()
+    const nextName = names[0]?.portfolio_name || 'default'
+    await loadPortfolioByName(nextName)
+    showPfMsg(`已刪除組合「${activePfName}」`)
+  }
+
+  const allPfOptions = Array.from(
+    new Set([activePfName, ...portfolioNames.map((n) => n.portfolio_name)]),
+  )
 
   return (
     <div className="space-y-5">
@@ -101,26 +202,15 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
 
       {tab === 'overlap' && (
         <div className="space-y-4">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
-            <div className="text-xs text-slate-500 dark:text-slate-400 mb-2">選擇欲比對的 ETF（至少 2 檔，僅顯示已有快照之標的）：</div>
-            <div className="flex flex-wrap gap-2">
-              {etfs.filter((e) => e.snapshot_count > 0).map((e) => (
-                <button
-                  key={e.id}
-                  onClick={() => toggleEtf(e.id)}
-                  className={`px-3 py-1 rounded-full text-xs font-medium border ${
-                    selectedIds.includes(e.id)
-                      ? 'bg-blue-600 text-white border-blue-600'
-                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  {e.symbol} {e.name}
-                </button>
-              ))}
-            </div>
-          </div>
+          <EtfSelectorPanel
+            etfs={etfs}
+            groups={groups}
+            selectedIds={selectedIds}
+            onChangeSelected={setSelectedIds}
+            onSendToPortfolio={handleSendToPortfolio}
+          />
 
-          {overlapRes && overlapRes.etfs?.length >= 2 && (
+          {overlapRes && overlapRes.etfs?.length >= 2 ? (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
                 <h3 className="text-sm font-semibold mb-2">加權重疊率熱力圖（Σ min(w_A, w_B)）</h3>
@@ -169,6 +259,10 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
                 )}
               </div>
             </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-xs text-slate-400">
+              請至少選取 2 檔已同步持股明細的 ETF，以產生跨 ETF 重疊率熱力圖。
+            </div>
           )}
         </div>
       )}
@@ -176,6 +270,52 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
       {tab === 'portfolio' && (
         <div className="space-y-4">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4 space-y-3">
+            {/* Saved portfolio manager bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">目前方案：</span>
+                <select
+                  value={activePfName}
+                  onChange={(e) => loadPortfolioByName(e.target.value)}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-medium"
+                >
+                  {allPfOptions.map((n) => {
+                    const cnt = portfolioNames.find((x) => x.portfolio_name === n)?.item_count
+                    return (
+                      <option key={n} value={n}>
+                        {n}{cnt !== undefined ? ` (${cnt} 檔)` : ''}
+                      </option>
+                    )
+                  })}
+                </select>
+                <button onClick={savePfAs} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <Save size={12} /> 另存新方案
+                </button>
+                <button onClick={() => savePf()} className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium">
+                  儲存組合
+                </button>
+                {portfolioNames.some((n) => n.portfolio_name === activePfName) && (
+                  <button onClick={deletePf} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10">
+                    <Trash2 size={12} /> 刪除
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <FolderInput size={13} className="text-sky-500" />
+                <select
+                  value={importGroupId}
+                  onChange={(e) => handleImportGroup(e.target.value)}
+                  className="rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 px-2.5 py-1.5 font-medium"
+                >
+                  <option value="">從自訂群組批次帶入...</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>{g.name} ({g.items.length} 檔)</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-semibold">設定持有部位（目前換算匯率：1 USD = {fxRate.toFixed(2)} TWD）</div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -189,27 +329,22 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
                 <button onClick={addPortfolioRow} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
                   <Plus size={13} /> 新增部位
                 </button>
-                <button onClick={calcPortfolio} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium">試算透視</button>
-                <button onClick={savePf} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-medium">儲存組合</button>
-                <button onClick={() => api.downloadPortfolioXlsx(items, displayCcy, excludeCash)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-medium">
+                <button onClick={() => calcPortfolio()} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium">試算透視</button>
+                <button onClick={() => api.downloadPortfolioXlsx(items, displayCcy, excludeCash, activePfName, lookthrough)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-medium">
                   <Download size={13} /> Excel
                 </button>
               </div>
             </div>
-            {pfMsg && <div className="text-xs text-emerald-500">{pfMsg}</div>}
+            {pfMsg && <div className="text-xs text-emerald-500 font-medium">{pfMsg}</div>}
             <div className="space-y-2">
               {items.map((row, idx) => (
                 <div key={idx} className="grid grid-cols-12 gap-2 items-center text-xs">
-                  <select
+                  <EtfSearchSelect
+                    etfs={etfs}
                     value={row.etf_id}
-                    onChange={(e) => {
-                      const chosen = etfs.find((x) => x.id === Number(e.target.value))
-                      updateRow(idx, { etf_id: Number(e.target.value), currency: chosen?.currency || row.currency })
-                    }}
-                    className="col-span-5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5"
-                  >
-                    {etfs.map((e) => <option key={e.id} value={e.id}>{e.symbol} — {e.name} ({e.currency})</option>)}
-                  </select>
+                    onChange={(chosen) => updateRow(idx, { etf_id: chosen.id, currency: chosen.currency })}
+                    className="col-span-5"
+                  />
                   <select value={row.input_mode} onChange={(e) => updateRow(idx, { input_mode: e.target.value as any })} className="col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5">
                     <option value="AMOUNT">金額</option>
                     <option value="WEIGHT">權重%</option>
@@ -226,6 +361,9 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
                   </button>
                 </div>
               ))}
+              {items.length === 0 && (
+                <div className="text-center py-6 text-xs text-slate-400">目前方案尚無部位，請點「新增部位」或從右上角「自訂群組批次帶入」。</div>
+              )}
             </div>
           </div>
 

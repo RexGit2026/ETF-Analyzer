@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 TWSE_PRICES_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TPEX_PRICES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+TWSE_ISSUED_SHARES_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
+TPEX_ISSUED_SHARES_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 FX_FALLBACK_URL = "https://open.er-api.com/v6/latest/USD"
 
 
@@ -100,7 +102,67 @@ def sync_tw_prices(conn: sqlite3.Connection) -> int:
             """,
             dir_batch,
         )
+    try:
+        sync_tw_issued_shares(conn)
+    except Exception as exc:
+        logger.warning("TW issued shares sync skipped: %s", exc)
     return saved
+
+
+def sync_tw_issued_shares(conn: sqlite3.Connection) -> int:
+    """Sync total issued ordinary shares for TWSE & TPEx stocks into tw_stock_directory.issued_shares."""
+    ts = datetime.now().isoformat(timespec="seconds")
+    batch: list[tuple[str, str, str, str, float, str]] = []
+    with httpx.Client(timeout=25.0, follow_redirects=True, headers=default_headers()) as client:
+        # TWSE listed
+        try:
+            resp = client.get(TWSE_ISSUED_SHARES_URL)
+            if resp.status_code == 200:
+                for item in resp.json():
+                    code = str(item.get("公司代號") or "").strip().upper()
+                    name = str(item.get("公司簡稱") or item.get("公司名稱") or "").strip()
+                    shares = parse_number(item.get("已發行普通股數或TDR原股發行股數") or item.get("已發行普通股數"))
+                    if code and shares and shares > 0:
+                        batch.append((code, name or code, normalize_tw_stock_name(name or code), "TWSE", float(shares), ts))
+        except Exception as exc:
+            logger.warning("TWSE issued shares fetch failed: %s", exc)
+
+        # TPEx OTC
+        try:
+            resp = client.get(TPEX_ISSUED_SHARES_URL)
+            if resp.status_code == 200:
+                for item in resp.json():
+                    code = str(item.get("SecuritiesCompanyCode") or "").strip().upper()
+                    name = str(item.get("CompanyAbbreviation") or item.get("CompanyName") or "").strip()
+                    shares = parse_number(item.get("IssueShares"))
+                    if code and shares and shares > 0:
+                        batch.append((code, name or code, normalize_tw_stock_name(name or code), "TPEX", float(shares), ts))
+        except Exception as exc:
+            logger.warning("TPEx issued shares fetch failed: %s", exc)
+
+    if batch:
+        conn.executemany(
+            """
+            INSERT INTO tw_stock_directory (ticker, name, norm_name, market, issued_shares, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                issued_shares=COALESCE(excluded.issued_shares, tw_stock_directory.issued_shares),
+                updated_at=excluded.updated_at
+            """,
+            batch,
+        )
+    return len(batch)
+
+
+def get_stock_issued_shares_map(conn: sqlite3.Connection) -> dict[str, float]:
+    """Return {TICKER_UPPER: issued_shares} for stocks with positive issued shares."""
+    try:
+        rows = conn.execute(
+            "SELECT ticker, issued_shares FROM tw_stock_directory WHERE issued_shares IS NOT NULL AND issued_shares > 0"
+        ).fetchall()
+        return {str(r["ticker"]).strip().upper(): float(r["issued_shares"]) for r in rows}
+    except Exception:
+        return {}
 
 
 def load_tw_name_to_ticker_map(conn: sqlite3.Connection) -> dict[str, str]:

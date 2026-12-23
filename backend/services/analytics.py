@@ -7,7 +7,11 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from backend.services.market_data import get_effective_fx_rate, get_latest_price_map
+from backend.services.market_data import (
+    get_effective_fx_rate,
+    get_latest_price_map,
+    get_stock_issued_shares_map,
+)
 
 QTY_REL_EPS = 0.0005  # 0.05% tolerance for quantity rounding noise
 WEIGHT_EPS = 0.0001   # 0.0001% weight tolerance
@@ -871,6 +875,26 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
 
     allow_isin_substr = len(q_up) >= 8 and bool(re.fullmatch(r"[A-Za-z0-9:\-]+", q_up))
 
+    price_map = get_latest_price_map(conn)
+    issued_map = get_stock_issued_shares_map(conn)
+    fx_rate, _, _ = get_effective_fx_rate(conn)
+
+    # Preload latest AUM per ETF (prefer etf_daily_metrics, fallback to latest snapshot)
+    etf_aum_map: dict[int, float] = {}
+    for mr in conn.execute(
+        """
+        SELECT m.etf_id, m.aum_native
+        FROM etf_daily_metrics m
+        INNER JOIN (
+            SELECT etf_id, MAX(as_of_date) AS max_dt
+            FROM etf_daily_metrics
+            WHERE aum_native IS NOT NULL AND aum_native > 0
+            GROUP BY etf_id
+        ) x ON m.etf_id = x.etf_id AND m.as_of_date = x.max_dt
+        """
+    ).fetchall():
+        etf_aum_map[int(mr["etf_id"])] = float(mr["aum_native"])
+
     etfs = conn.execute("SELECT * FROM etfs WHERE is_active = 1").fetchall()
     matches: list[dict[str, Any]] = []
 
@@ -881,6 +905,9 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
             continue
         latest_dt = snaps[0]["as_of_date"]
         prev_dt = snaps[1]["as_of_date"] if len(snaps) > 1 else None
+        etf_aum = etf_aum_map.get(eid) or _safe_float(snaps[0].get("aum_native"))
+        etf_ccy = str(e["currency"] or ("TWD" if e["market"] == "TW" else "USD")).upper()
+
         clauses: list[str] = []
         params: list[Any] = [eid, latest_dt]
         for tk in exact_tickers:
@@ -920,6 +947,35 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
             w_from = float(prev_row["weight_pct"]) if prev_row else None
             q_to = _holding_qty(dict(r))
             q_from = _holding_qty(dict(prev_row)) if prev_row else None
+            ck = str(r["constituent_key"])
+            ht = str(r["holding_type"])
+            tk_clean = str(r["ticker"] or "").strip().upper().split(" ")[0]
+            px_info = price_map.get(ck)
+            close_px = float(px_info[0]) if px_info else None
+            px_ccy = str(px_info[1]).upper() if px_info else str(r["currency"] or etf_ccy).upper()
+
+            effective_qty = q_to
+            qty_is_estimated = False
+            if ht == "EQUITY" and (effective_qty is None or effective_qty <= 0):
+                if etf_aum and etf_aum > 0 and close_px and close_px > 0 and w_to > 0:
+                    aum_in_px_ccy = etf_aum
+                    if etf_ccy != px_ccy:
+                        aum_in_px_ccy = (etf_aum * fx_rate) if (etf_ccy == "USD" and px_ccy == "TWD") else (etf_aum / fx_rate)
+                    effective_qty = round((aum_in_px_ccy * w_to / 100.0) / close_px, 0)
+                    qty_is_estimated = True
+
+            row_issued = issued_map.get(tk_clean) if (ht == "EQUITY" and tk_clean) else None
+            pct_of_issued = (
+                round(effective_qty / row_issued * 100.0, 4)
+                if (effective_qty is not None and row_issued and row_issued > 0)
+                else None
+            )
+            est_mv = (
+                round(effective_qty * close_px, 2)
+                if (effective_qty is not None and close_px and close_px > 0)
+                else _safe_float(r["market_value"])
+            )
+
             matches.append(
                 {
                     "etf_id": eid,
@@ -929,20 +985,95 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
                     "asset_class": e["asset_class"],
                     "as_of_date": latest_dt,
                     "prev_date": prev_dt,
-                    "constituent_key": r["constituent_key"],
+                    "constituent_key": ck,
                     "ticker": r["ticker"],
                     "name": r["name"],
-                    "holding_type": r["holding_type"],
+                    "holding_type": ht,
                     "weight_pct": round(w_to, 4),
                     "delta_weight_pct": round(w_to - w_from, 4) if w_from is not None else None,
                     "qty": q_to,
+                    "effective_qty": effective_qty,
+                    "qty_is_estimated": qty_is_estimated,
                     "delta_qty": round(q_to - q_from, 4) if (q_to is not None and q_from is not None) else None,
+                    "est_market_value": est_mv,
+                    "pct_of_issued": pct_of_issued,
+                    "issued_shares": row_issued,
                     "coupon_rate": _safe_float(r["coupon_rate"]),
                     "maturity_date": r["maturity_date"],
                 }
             )
     matches.sort(key=lambda x: x["weight_pct"], reverse=True)
-    return {"query": q, "total": len(matches), "matches": matches}
+
+    # Compute aggregated ownership summary for the primary equity target
+    equity_counts: dict[str, int] = defaultdict(int)
+    equity_sample: dict[str, dict[str, Any]] = {}
+    for m in matches:
+        if m["holding_type"] == "EQUITY":
+            ck = m["constituent_key"]
+            equity_counts[ck] += 1
+            if ck not in equity_sample:
+                equity_sample[ck] = m
+
+    summary: dict[str, Any] | None = None
+    if equity_counts:
+        primary_key = max(equity_counts.items(), key=lambda kv: kv[1])[0]
+        ref = equity_sample[primary_key]
+        p_ticker = str(ref.get("ticker") or "").strip().upper().split(" ")[0]
+        p_market = "TW" if primary_key.startswith("TW:") else "US"
+        p_px_info = price_map.get(primary_key)
+        p_price = float(p_px_info[0]) if p_px_info else None
+        p_ccy = str(p_px_info[1]).upper() if p_px_info else ("TWD" if p_market == "TW" else "USD")
+        p_issued = issued_map.get(p_ticker) if p_ticker else None
+
+        seen_etfs: set[int] = set()
+        exact_etf_count = 0
+        estimated_etf_count = 0
+        missing_qty_etf_count = 0
+        total_exact_shares = 0.0
+        total_combined_shares = 0.0
+        total_delta_shares = 0.0
+        has_delta = False
+
+        for m in matches:
+            if m["constituent_key"] != primary_key or m["etf_id"] in seen_etfs:
+                continue
+            seen_etfs.add(m["etf_id"])
+            if m["qty"] is not None and m["qty"] > 0:
+                exact_etf_count += 1
+                total_exact_shares += float(m["qty"])
+                total_combined_shares += float(m["qty"])
+            elif m["qty_is_estimated"] and m["effective_qty"] is not None:
+                estimated_etf_count += 1
+                total_combined_shares += float(m["effective_qty"])
+            else:
+                missing_qty_etf_count += 1
+            if m["delta_qty"] is not None:
+                total_delta_shares += float(m["delta_qty"])
+                has_delta = True
+
+        summary = {
+            "target_key": primary_key,
+            "target_ticker": p_ticker or None,
+            "target_name": ref.get("name"),
+            "market": p_market,
+            "currency": p_ccy,
+            "multi_target": len(equity_counts) > 1,
+            "distinct_targets": len(equity_counts),
+            "etf_count": len(seen_etfs),
+            "exact_etf_count": exact_etf_count,
+            "estimated_etf_count": estimated_etf_count,
+            "missing_qty_etf_count": missing_qty_etf_count,
+            "issued_shares": p_issued,
+            "latest_price": p_price,
+            "total_exact_shares": round(total_exact_shares, 0),
+            "total_combined_shares": round(total_combined_shares, 0),
+            "total_delta_shares": round(total_delta_shares, 0) if has_delta else None,
+            "exact_pct_of_issued": round(total_exact_shares / p_issued * 100.0, 4) if (p_issued and p_issued > 0) else None,
+            "combined_pct_of_issued": round(total_combined_shares / p_issued * 100.0, 4) if (p_issued and p_issued > 0) else None,
+            "total_est_market_value": round(total_combined_shares * p_price, 2) if (p_price and p_price > 0) else None,
+        }
+
+    return {"query": q, "total": len(matches), "summary": summary, "matches": matches}
 
 
 def compute_resonance(

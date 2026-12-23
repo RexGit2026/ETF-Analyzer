@@ -88,6 +88,11 @@ class PortfolioLookthroughRequest(BaseModel):
     exclude_cash: bool = False
 
 
+class DashboardExportRequest(BaseModel):
+    group_name: str = "全部清單"
+    items: list[dict[str, Any]]
+
+
 class AlertRuleCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     etf_id: int | None = None

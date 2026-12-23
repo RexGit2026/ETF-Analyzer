@@ -12,7 +12,11 @@ from backend.services.analytics import (
     compute_resonance,
     get_etf_snapshot_dates,
 )
-from backend.services.market_data import get_effective_fx_rate, get_latest_price_map
+from backend.services.market_data import (
+    get_effective_fx_rate,
+    get_latest_price_map,
+    get_stock_issued_shares_map,
+)
 from backend.services.watchlist_service import load_watchlists
 
 
@@ -25,6 +29,8 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
     with db_session(db_path) as conn:
         fx_rate, fx_date, fx_source = get_effective_fx_rate(conn)
         price_map = get_latest_price_map(conn)
+        issued_map = get_stock_issued_shares_map(conn)
+        stock_shares_out: dict[str, dict[str, Any]] = {}
 
         rows = conn.execute(
             "SELECT * FROM etfs WHERE is_active = 1 ORDER BY track_holdings DESC, market ASC, asset_class ASC, symbol ASC"
@@ -98,6 +104,18 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
                     if ck not in prices_subset and ck in price_map:
                         px, px_ccy = price_map[ck]
                         prices_subset[ck] = [px, px_ccy]
+                    if hd.get("holding_type") == "EQUITY" and ck not in stock_shares_out:
+                        tk_clean = str(hd.get("ticker") or "").strip().upper().split(" ")[0]
+                        px_info = price_map.get(ck)
+                        ish = issued_map.get(tk_clean) if tk_clean else None
+                        if ish or px_info:
+                            stock_shares_out[ck] = {
+                                "ticker": tk_clean or None,
+                                "name": hd.get("name"),
+                                "issued_shares": ish,
+                                "close_price": px_info[0] if px_info else None,
+                                "currency": px_info[1] if px_info else (hd.get("currency") or "TWD"),
+                            }
                 holdings_by_date[dt] = hlist
 
             etf_bundle = {
@@ -112,6 +130,10 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
                 encoding="utf-8",
             )
             exported_files += 1
+
+        (target / "stock_shares.json").write_text(
+            json.dumps(stock_shares_out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+        )
 
         manifest = {
             "generated_at": now_iso(),

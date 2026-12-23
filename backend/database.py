@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS tw_stock_directory (
     name TEXT NOT NULL,
     norm_name TEXT NOT NULL,
     market TEXT NOT NULL DEFAULT 'TWSE',
+    issued_shares REAL,
     updated_at TEXT NOT NULL
 );
 
@@ -212,6 +213,9 @@ def init_db(db_path: Path | str | None = None, seed: bool = True) -> None:
             conn.execute("ALTER TABLE etfs ADD COLUMN track_holdings INTEGER NOT NULL DEFAULT 1")
         # Enable full holdings tracking for all Taiwan ETFs
         conn.execute("UPDATE etfs SET track_holdings = 1 WHERE market = 'TW' AND track_holdings = 0")
+        dir_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tw_stock_directory)").fetchall()}
+        if "issued_shares" not in dir_cols:
+            conn.execute("ALTER TABLE tw_stock_directory ADD COLUMN issued_shares REAL")
         if seed:
             _seed_defaults(conn)
 

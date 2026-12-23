@@ -11,6 +11,7 @@ interface StaticEtfBundle {
 const BASE = `${import.meta.env.BASE_URL || '/'}static-data/`
 const bundleCache = new Map<number, StaticEtfBundle>()
 let manifestCache: any = null
+let stockSharesCache: Record<string, { ticker: string | null; name: string; issued_shares: number | null; close_price: number | null; currency: string }> | null = null
 
 async function fetchJson<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE}${path}`)
@@ -21,6 +22,13 @@ async function fetchJson<T>(path: string): Promise<T> {
 export async function getManifest() {
   if (!manifestCache) manifestCache = await fetchJson<any>('manifest.json')
   return manifestCache
+}
+
+export async function getStockSharesMap() {
+  if (!stockSharesCache) {
+    stockSharesCache = await fetchJson<any>('stock_shares.json').catch(() => ({}))
+  }
+  return stockSharesCache || {}
 }
 
 export async function getStaticEtfs(trackedOnly = true): Promise<EtfItem[]> {
@@ -464,18 +472,25 @@ export async function computeStaticPortfolioLookthrough(items: PortfolioItemInpu
 
 export async function computeStaticReverseLookup(q: string) {
   const query = q.trim().toLowerCase()
-  if (!query) return { query: '', total: 0, matches: [] }
+  if (!query) return { query: '', total: 0, summary: null, matches: [] }
   const qNorm = query.replace(/臺/g, '台')
   const qUp = query.toUpperCase()
   const isPureDigits = /^\d+$/.test(query)
   const isLongCode = qUp.length >= 8 && /^[A-Z0-9:-]+$/.test(qUp)
-  const etfs = await getStaticEtfs(true)
+  const [etfs, sharesMap, manifest] = await Promise.all([
+    getStaticEtfs(true),
+    getStockSharesMap(),
+    getManifest().catch(() => ({ fx: { rate: 32 } })),
+  ])
+  const fxRate = Number(manifest?.fx?.rate || 32)
   const matches: any[] = []
   for (const e of etfs) {
     if (!e.snapshot_count) continue
     const b = await getStaticBundle(e.id).catch(() => null)
     if (!b || !b.snapshots.length) continue
     const dt = b.snapshots[0].as_of_date
+    const etfAum = e.latest_aum_native || (b.metrics.length ? Number(b.metrics[b.metrics.length - 1].aum_native || 0) : 0)
+    const etfCcy = String(e.currency || (e.market === 'TW' ? 'TWD' : 'USD')).toUpperCase()
     for (const h of b.holdings_by_date[dt] || []) {
       const tickerUp = String(h.ticker || '').toUpperCase()
       const ckUp = String(h.constituent_key || '').toUpperCase()
@@ -494,12 +509,84 @@ export async function computeStaticReverseLookup(q: string) {
         (isLongCode && isinUp.includes(qUp)) ||
         ((!isPureDigits || h.holding_type !== 'BOND') && nameNorm.includes(qNorm))
       if (matched) {
-        matches.push({ etf_id: e.id, etf_symbol: e.symbol, etf_name: e.name, market: e.market, as_of_date: dt, constituent_key: h.constituent_key, ticker: h.ticker, name: h.name, weight_pct: Number(h.weight_pct || 0), delta_weight_pct: null, qty: holdingQty(h), delta_qty: null })
+        const ck = String(h.constituent_key)
+        const sInfo = sharesMap[ck]
+        const pxPair = b.prices?.[ck]
+        const closePx = sInfo?.close_price ?? (pxPair ? Number(pxPair[0]) : null)
+        const pxCcy = String(sInfo?.currency || (pxPair ? pxPair[1] : etfCcy)).toUpperCase()
+        const exactQty = holdingQty(h)
+        const wTo = Number(h.weight_pct || 0)
+        let effectiveQty = exactQty
+        let qtyIsEstimated = false
+        if (h.holding_type === 'EQUITY' && (!effectiveQty || effectiveQty <= 0) && etfAum > 0 && closePx && closePx > 0 && wTo > 0) {
+          let aumInPxCcy = etfAum
+          if (etfCcy !== pxCcy) aumInPxCcy = (etfCcy === 'USD' && pxCcy === 'TWD') ? etfAum * fxRate : etfAum / fxRate
+          effectiveQty = Math.round(((aumInPxCcy * wTo) / 100) / closePx)
+          qtyIsEstimated = true
+        }
+        const issued = sInfo?.issued_shares ?? null
+        const pctOfIssued = (effectiveQty !== null && issued && issued > 0) ? Number(((effectiveQty / issued) * 100).toFixed(4)) : null
+        const estMv = (effectiveQty !== null && closePx && closePx > 0) ? Number((effectiveQty * closePx).toFixed(2)) : (h.market_value ?? null)
+        matches.push({
+          etf_id: e.id, etf_symbol: e.symbol, etf_name: e.name, market: e.market, as_of_date: dt,
+          constituent_key: ck, ticker: h.ticker, name: h.name, holding_type: h.holding_type,
+          weight_pct: wTo, delta_weight_pct: null, qty: exactQty, effective_qty: effectiveQty,
+          qty_is_estimated: qtyIsEstimated, delta_qty: null, est_market_value: estMv,
+          pct_of_issued: pctOfIssued, issued_shares: issued,
+        })
       }
     }
   }
   matches.sort((a, b) => b.weight_pct - a.weight_pct)
-  return { query: q, total: matches.length, matches }
+
+  const eqCounts = new Map<string, number>()
+  const eqRef = new Map<string, any>()
+  for (const m of matches) {
+    if (m.holding_type === 'EQUITY') {
+      eqCounts.set(m.constituent_key, (eqCounts.get(m.constituent_key) || 0) + 1)
+      if (!eqRef.has(m.constituent_key)) eqRef.set(m.constituent_key, m)
+    }
+  }
+  let summary: any = null
+  if (eqCounts.size > 0) {
+    const primaryKey = [...eqCounts.entries()].sort((a, b) => b[1] - a[1])[0][0]
+    const ref = eqRef.get(primaryKey)
+    const sInfo = sharesMap[primaryKey]
+    const pIssued = sInfo?.issued_shares ?? ref.issued_shares ?? null
+    const pPrice = sInfo?.close_price ?? null
+    const pCcy = sInfo?.currency || (primaryKey.startsWith('TW:') ? 'TWD' : 'USD')
+    const seen = new Set<number>()
+    let exactCnt = 0, estCnt = 0, missCnt = 0, totExact = 0, totComb = 0
+    for (const m of matches) {
+      if (m.constituent_key !== primaryKey || seen.has(m.etf_id)) continue
+      seen.add(m.etf_id)
+      if (m.qty !== null && m.qty > 0) { exactCnt++; totExact += m.qty; totComb += m.qty }
+      else if (m.qty_is_estimated && m.effective_qty !== null) { estCnt++; totComb += m.effective_qty }
+      else missCnt++
+    }
+    summary = {
+      target_key: primaryKey,
+      target_ticker: String(ref.ticker || '').split(' ')[0] || null,
+      target_name: ref.name,
+      market: primaryKey.startsWith('TW:') ? 'TW' : 'US',
+      currency: pCcy,
+      multi_target: eqCounts.size > 1,
+      distinct_targets: eqCounts.size,
+      etf_count: seen.size,
+      exact_etf_count: exactCnt,
+      estimated_etf_count: estCnt,
+      missing_qty_etf_count: missCnt,
+      issued_shares: pIssued,
+      latest_price: pPrice,
+      total_exact_shares: Math.round(totExact),
+      total_combined_shares: Math.round(totComb),
+      total_delta_shares: null,
+      exact_pct_of_issued: pIssued && pIssued > 0 ? Number(((totExact / pIssued) * 100).toFixed(4)) : null,
+      combined_pct_of_issued: pIssued && pIssued > 0 ? Number(((totComb / pIssued) * 100).toFixed(4)) : null,
+      total_est_market_value: pPrice && pPrice > 0 ? Number((totComb * pPrice).toFixed(2)) : null,
+    }
+  }
+  return { query: q, total: matches.length, summary, matches }
 }
 
 export function downloadDiffAsCsv(diff: EtfDiffResponse) {

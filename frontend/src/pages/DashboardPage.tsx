@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowUp, ArrowUpDown, Database, DownloadCloud, Eye, EyeOff, FolderCog, Plus, RefreshCw, Search, Trash2, Upload, TrendingUp, TrendingDown } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpDown, Database, Download, DownloadCloud, Eye, EyeOff, FolderCog, Plus, RefreshCw, Search, Trash2, Upload, TrendingUp, TrendingDown } from 'lucide-react'
 import { api, IS_STATIC_MODE } from '../api/client'
 import { StatCard } from '../components/StatCard'
 import { AddEtfModal } from '../components/AddEtfModal'
@@ -269,19 +269,27 @@ export function DashboardPage({
             <span className="text-xs text-slate-400">顯示 {filtered.length} 檔</span>
           </div>
 
-          {!IS_STATIC_MODE && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button onClick={handleSyncCatalog} disabled={catalogBusy} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-300 text-xs hover:bg-amber-500/10 disabled:opacity-50">
-                <Database size={13} /> {catalogBusy ? '同步中...' : '更新全台規模'}
-              </button>
-              <button onClick={() => setImportOpen(true)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                <Upload size={13} /> 匯入 CSV
-              </button>
-              <button onClick={() => setAddOpen(true)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium">
-                <Plus size={13} /> 新增 ETF
-              </button>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => api.downloadDashboardXlsx(filtered, groupNoteMap, activeGroup?.name || '全部清單').catch((err: any) => setNotice(`匯出 Excel 失敗：${err.message}`))}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+            >
+              <Download size={13} /> 匯出 Excel
+            </button>
+            {!IS_STATIC_MODE && (
+              <>
+                <button onClick={handleSyncCatalog} disabled={catalogBusy} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-300 text-xs hover:bg-amber-500/10 disabled:opacity-50">
+                  <Database size={13} /> {catalogBusy ? '同步中...' : '更新全台規模'}
+                </button>
+                <button onClick={() => setImportOpen(true)} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <Upload size={13} /> 匯入 CSV
+                </button>
+                <button onClick={() => setAddOpen(true)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium">
+                  <Plus size={13} /> 新增 ETF
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="overflow-x-auto max-h-[680px]">
