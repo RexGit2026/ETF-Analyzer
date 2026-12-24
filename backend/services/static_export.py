@@ -42,12 +42,20 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
         (target / "etfs.json").write_text(json.dumps(enriched, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         (target / "watchlists.json").write_text(json.dumps(load_watchlists(), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-        # Write leaderboard, resonance, alerts
-        lb = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=30)
-        (target / "aum_leaderboard.json").write_text(json.dumps(lb, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        # Write multi-window leaderboard, resonance, alerts
+        lb_by_days: dict[str, Any] = {}
+        for d_win in (1, 3, 5, 10, 30, 90):
+            lb_by_days[str(d_win)] = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=d_win)
+        lb_default = dict(lb_by_days["30"])
+        lb_default["by_days"] = lb_by_days
+        (target / "aum_leaderboard.json").write_text(json.dumps(lb_default, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-        res_all = compute_resonance(conn, market="ALL", lookback_days=14)
-        (target / "resonance.json").write_text(json.dumps(res_all, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        res_by_days: dict[str, Any] = {}
+        for d_win in (7, 14, 30, 90):
+            res_by_days[str(d_win)] = compute_resonance(conn, market="ALL", lookback_days=d_win, limit=150)
+        res_default = dict(res_by_days["14"])
+        res_default["by_days"] = res_by_days
+        (target / "resonance.json").write_text(json.dumps(res_default, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
         alert_rows = conn.execute(
             """
@@ -64,7 +72,16 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
         }
         (target / "alerts.json").write_text(json.dumps(alerts_payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-        # Write per-ETF data bundles for all ETFs with snapshots or metrics
+        # Write per-ETF data bundles for all ETFs with snapshots or metrics + compact reverse lookup index
+        reverse_items: list[dict[str, Any]] = []
+        tw_dir_subset: dict[str, str] = {}
+        dir_lookup: dict[str, str] = {}
+        try:
+            for dr in conn.execute("SELECT ticker, name FROM tw_stock_directory").fetchall():
+                dir_lookup[str(dr["ticker"]).strip().upper()] = str(dr["name"])
+        except Exception:
+            pass
+
         exported_files = 0
         for e in enriched:
             eid = int(e["id"])
@@ -118,6 +135,56 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
                             }
                 holdings_by_date[dt] = hlist
 
+            # Populate compact reverse_index.json with precomputed Weight Δ% and Qty Δ vs previous snapshot
+            if snaps:
+                latest_dt = snaps[0]["as_of_date"]
+                prev_dt = snaps[1]["as_of_date"] if len(snaps) > 1 else None
+                prev_by_ck: dict[str, dict[str, Any]] = {}
+                if prev_dt:
+                    for ph in holdings_by_date.get(prev_dt, []):
+                        prev_by_ck[str(ph["constituent_key"])] = ph
+                etf_aum = e.get("latest_aum_native") or (float(metrics_rows[-1]["aum_native"]) if metrics_rows and metrics_rows[-1]["aum_native"] else None)
+                for hd in holdings_by_date.get(latest_dt, []):
+                    ht = str(hd.get("holding_type") or "")
+                    if ht in ("CASH", "DERIVATIVE"):
+                        continue
+                    ck = str(hd["constituent_key"])
+                    prev_h = prev_by_ck.get(ck)
+                    w_to = float(hd.get("weight_pct") or 0.0)
+                    w_from = float(prev_h["weight_pct"]) if prev_h and prev_h.get("weight_pct") is not None else None
+                    q_to = hd.get("par_value") if ht == "BOND" and hd.get("par_value") is not None else hd.get("shares")
+                    if q_to is None and hd.get("par_value") is not None:
+                        q_to = hd.get("par_value")
+                    q_from = None
+                    if prev_h:
+                        q_from = prev_h.get("par_value") if ht == "BOND" and prev_h.get("par_value") is not None else prev_h.get("shares")
+                        if q_from is None and prev_h.get("par_value") is not None:
+                            q_from = prev_h.get("par_value")
+                    tk_raw = str(hd.get("ticker") or "").strip()
+                    tk_clean = tk_raw.upper().split(" ")[0]
+                    if tk_clean and tk_clean in dir_lookup and tk_clean not in tw_dir_subset:
+                        tw_dir_subset[tk_clean] = dir_lookup[tk_clean]
+                    reverse_items.append({
+                        "eid": eid,
+                        "sym": e["symbol"],
+                        "enm": e["name"],
+                        "emk": e["market"],
+                        "ec": e["currency"],
+                        "aum": etf_aum,
+                        "dt": latest_dt,
+                        "pdt": prev_dt,
+                        "ck": ck,
+                        "tk": tk_raw or None,
+                        "nm": hd.get("name"),
+                        "ht": ht,
+                        "ic": hd.get("isin_or_cusip"),
+                        "w": round(w_to, 4),
+                        "dw": round(w_to - w_from, 4) if w_from is not None else None,
+                        "q": q_to,
+                        "dq": round(float(q_to) - float(q_from), 4) if (q_to is not None and q_from is not None) else None,
+                        "mv": hd.get("market_value"),
+                    })
+
             etf_bundle = {
                 "etf": e,
                 "snapshots": snaps,
@@ -133,6 +200,10 @@ def export_static_bundle(out_dir: Path | str, max_snapshots_per_etf: int = 20, d
 
         (target / "stock_shares.json").write_text(
             json.dumps(stock_shares_out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+        )
+        (target / "reverse_index.json").write_text(
+            json.dumps({"tw_dir": tw_dir_subset, "items": reverse_items}, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
         )
 
         manifest = {

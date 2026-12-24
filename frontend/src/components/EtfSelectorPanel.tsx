@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { ArrowRight, Check, Search, Trash2, X } from 'lucide-react'
+import { ArrowRight, Check, FolderCog, Save, Search, Trash2, X } from 'lucide-react'
 import type { EtfItem, WatchlistGroup } from '../types'
 
 const QUICK_PRESETS: { label: string; symbols: string[] }[] = [
@@ -15,6 +15,8 @@ interface EtfSelectorPanelProps {
   selectedIds: number[]
   onChangeSelected: (ids: number[]) => void
   onSendToPortfolio?: (ids: number[]) => void
+  onOpenGroupManager?: () => void
+  onSaveSelectedAsGroup?: () => void
 }
 
 export function EtfSelectorPanel({
@@ -23,6 +25,8 @@ export function EtfSelectorPanel({
   selectedIds,
   onChangeSelected,
   onSendToPortfolio,
+  onOpenGroupManager,
+  onSaveSelectedAsGroup,
 }: EtfSelectorPanelProps) {
   const [search, setSearch] = useState('')
   const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>('ALL')
@@ -110,6 +114,14 @@ export function EtfSelectorPanel({
           })}
         </div>
         <div className="flex items-center gap-2 shrink-0 text-xs">
+          {selectedIds.length > 0 && onSaveSelectedAsGroup && (
+            <button
+              onClick={onSaveSelectedAsGroup}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 font-medium"
+            >
+              <Save size={12} /> 存為新群組
+            </button>
+          )}
           {selectedIds.length > 0 && (
             <button
               onClick={() => onChangeSelected([])}
@@ -164,6 +176,14 @@ export function EtfSelectorPanel({
             className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium ml-1"
           >
             載入整組
+          </button>
+        )}
+        {onOpenGroupManager && (
+          <button
+            onClick={onOpenGroupManager}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300 hover:bg-sky-500/20 font-medium ml-auto"
+          >
+            <FolderCog size={12} /> 管理 / 新增群組
           </button>
         )}
       </div>

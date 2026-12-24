@@ -530,10 +530,16 @@ def compute_aum_flow_leaderboard(
 
     inflows = sorted([i for i in items if i["flow_contrib_twd"] > 0], key=lambda x: x["flow_contrib_twd"], reverse=True)
     outflows = sorted([i for i in items if i["flow_contrib_twd"] < 0], key=lambda x: x["flow_contrib_twd"])
+    from_dates = [i["from_date"] for i in items if i.get("from_date")]
+    to_dates = [i["to_date"] for i in items if i.get("to_date")]
     return {
         "market": market,
         "lookback_days": lookback_days,
         "total_tracked": len(items),
+        "date_range": {
+            "from_date": min(from_dates) if from_dates else None,
+            "to_date": max(to_dates) if to_dates else None,
+        },
         "inflows": inflows[:15],
         "outflows": outflows[:15],
         "all_items": sorted(items, key=lambda x: x["flow_contrib_twd"], reverse=True),
@@ -830,20 +836,53 @@ def compute_portfolio_lookthrough(
     }
 
 
-def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, Any]:
+_FOREIGN_ETF_KEYWORDS = (
+    "日本", "日經", "東證", "中國", "香港", "恒生", "滬深", "上証", "A50", "深証",
+    "韓國", "KOSPI", "美國", "標普", "S&P", "NASDAQ", "納斯達克", "那斯達克",
+    "道瓊", "費城", "北美", "歐洲", "印度", "越南", "澳洲", "全球", "世界",
+    "亞太", "FANG", "MAG7", "ARK",
+)
+_FOREIGN_TICKER_SUFFIXES = (
+    " JP", " JT", " HK", " CH", " CN", " KS", " KR", " US", " LN",
+    " GY", " FP", " AU", " SG", " IN", " VN", " SS", " SZ",
+)
+
+
+def _is_foreign_equity_etf(etf_name: str, etf_market: str) -> bool:
+    if str(etf_market).upper() == "US":
+        return True
+    nm = str(etf_name or "").upper()
+    return any(k.upper() in nm for k in _FOREIGN_ETF_KEYWORDS)
+
+
+def _has_foreign_ticker_suffix(ticker: str | None) -> bool:
+    if not ticker:
+        return False
+    tk_up = str(ticker).strip().upper()
+    return any(tk_up.endswith(suf) for suf in _FOREIGN_TICKER_SUFFIXES)
+
+
+def compute_reverse_lookup(
+    conn: sqlite3.Connection,
+    query: str,
+    target_market: str = "AUTO",
+) -> dict[str, Any]:
     q = (query or "").strip()
     if not q:
-        return {"query": "", "matches": []}
+        return {"query": "", "target_market": target_market, "total": 0, "summary": None, "matches": []}
+    tm = (target_market or "AUTO").upper()
     q_up = q.upper()
+
     # Expand search terms via TWSE/TPEx stock directory so ticker <-> Chinese name always match
     dir_rows: list[Any] = []
-    try:
-        dir_rows = conn.execute(
-            "SELECT ticker, name FROM tw_stock_directory WHERE ticker = ? OR norm_name = ?",
-            (q_up, q.replace("臺", "台").upper()),
-        ).fetchall()
-    except Exception:
-        pass
+    if tm != "US":
+        try:
+            dir_rows = conn.execute(
+                "SELECT ticker, name FROM tw_stock_directory WHERE ticker = ? OR norm_name = ?",
+                (q_up, q.replace("臺", "台").upper()),
+            ).fetchall()
+        except Exception:
+            pass
 
     exact_tickers: list[str] = []
     for dr in dir_rows:
@@ -873,13 +912,21 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
     if not (q.isdigit() and dir_rows):
         _add_name_term(q)
 
+    norm_tw_name_terms = {t.replace("臺", "台").upper() for t in name_terms if not t.isdigit()}
     allow_isin_substr = len(q_up) >= 8 and bool(re.fullmatch(r"[A-Za-z0-9:\-]+", q_up))
+
+    effective_tm = tm
+    if tm == "AUTO":
+        if dir_rows:
+            effective_tm = "TW"
+        elif re.fullmatch(r"[A-Za-z]{1,6}", q):
+            effective_tm = "ALL"
 
     price_map = get_latest_price_map(conn)
     issued_map = get_stock_issued_shares_map(conn)
     fx_rate, _, _ = get_effective_fx_rate(conn)
 
-    # Preload latest AUM per ETF (prefer etf_daily_metrics, fallback to latest snapshot)
+    # Preload latest AUM per ETF in one query
     etf_aum_map: dict[int, float] = {}
     for mr in conn.execute(
         """
@@ -895,113 +942,188 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
     ).fetchall():
         etf_aum_map[int(mr["etf_id"])] = float(mr["aum_native"])
 
-    etfs = conn.execute("SELECT * FROM etfs WHERE is_active = 1").fetchall()
-    matches: list[dict[str, Any]] = []
+    # Preload latest and previous snapshot dates per ETF in ONE query (replaces 387+ queries)
+    snap_dates_by_etf: dict[int, list[tuple[str, float | None]]] = defaultdict(list)
+    for sr in conn.execute(
+        """
+        SELECT s.etf_id, s.as_of_date, s.aum_native
+        FROM snapshots s
+        INNER JOIN etfs e ON e.id = s.etf_id
+        WHERE e.is_active = 1
+        ORDER BY s.etf_id ASC, s.as_of_date DESC
+        """
+    ).fetchall():
+        eid = int(sr["etf_id"])
+        if len(snap_dates_by_etf[eid]) < 2:
+            snap_dates_by_etf[eid].append((str(sr["as_of_date"]), _safe_float(sr["aum_native"])))
 
-    for e in etfs:
-        eid = int(e["id"])
-        snaps = get_etf_snapshot_dates(conn, eid)
-        if not snaps:
-            continue
-        latest_dt = snaps[0]["as_of_date"]
-        prev_dt = snaps[1]["as_of_date"] if len(snaps) > 1 else None
-        etf_aum = etf_aum_map.get(eid) or _safe_float(snaps[0].get("aum_native"))
-        etf_ccy = str(e["currency"] or ("TWD" if e["market"] == "TW" else "USD")).upper()
+    if not snap_dates_by_etf:
+        return {"query": q, "target_market": effective_tm, "total": 0, "summary": None, "matches": []}
 
-        clauses: list[str] = []
-        params: list[Any] = [eid, latest_dt]
-        for tk in exact_tickers:
+    # Build bulk holding match SQL
+    clauses: list[str] = []
+    params: list[Any] = []
+    for tk in exact_tickers:
+        is_alpha_tk = bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9.\-]{0,9}", tk))
+        if is_alpha_tk:
             clauses.append(
-                "(UPPER(ticker) = ? OR UPPER(ticker) LIKE ? OR UPPER(constituent_key) IN (?, ?, ?) "
-                "OR UPPER(constituent_key) LIKE ? OR UPPER(constituent_key) LIKE ?)"
+                "(UPPER(h.ticker) = ? OR UPPER(h.ticker) LIKE ? OR UPPER(h.constituent_key) IN (?, ?, ?) "
+                "OR UPPER(h.constituent_key) LIKE ? OR UPPER(h.constituent_key) LIKE ?)"
             )
             params.extend([tk, f"{tk} %", f"TW:{tk}", f"US:{tk}", tk, f"TW:{tk} %", f"US:{tk} %"])
-        clauses.append("(UPPER(isin_or_cusip) = ? OR UPPER(constituent_key) = ?)")
-        params.extend([q_up, f"BOND:{q_up}"])
-        if allow_isin_substr:
-            clauses.append("UPPER(isin_or_cusip) LIKE ?")
-            params.append(f"%{q_up}%")
-        for nt in name_terms:
-            if nt.isdigit():
-                clauses.append("(holding_type != 'BOND' AND name LIKE ?)")
-            else:
-                clauses.append("name LIKE ?")
-            params.append(f"%{nt}%")
-        rows = conn.execute(
+        else:
+            # Pure-digit TW tickers MUST NOT match foreign exchange suffixes like '7751 JP' or '7751 JT'
+            clauses.append("(UPPER(h.ticker) = ? OR UPPER(h.constituent_key) IN (?, ?, ?))")
+            params.extend([tk, f"TW:{tk}", f"US:{tk}", tk])
+    clauses.append("(UPPER(h.isin_or_cusip) = ? OR UPPER(h.constituent_key) = ?)")
+    params.extend([q_up, f"BOND:{q_up}"])
+    if allow_isin_substr:
+        clauses.append("UPPER(h.isin_or_cusip) LIKE ?")
+        params.append(f"%{q_up}%")
+    for nt in name_terms:
+        if nt.isdigit():
+            clauses.append("(h.holding_type != 'BOND' AND h.name LIKE ?)")
+        else:
+            clauses.append("h.name LIKE ?")
+        params.append(f"%{nt}%")
+
+    raw_rows = conn.execute(
+        f"""
+        SELECT h.*, e.symbol AS etf_symbol, e.name AS etf_name, e.market AS etf_market,
+               e.asset_class AS etf_asset_class, e.currency AS etf_currency
+        FROM holdings h
+        INNER JOIN etfs e ON e.id = h.etf_id
+        WHERE e.is_active = 1
+          AND ({' OR '.join(clauses)})
+        ORDER BY h.weight_pct DESC
+        """,
+        params,
+    ).fetchall()
+
+    # Filter strictly to each ETF's latest snapshot date and apply cross-market disambiguation
+    latest_hits: list[sqlite3.Row] = []
+    prev_keys: set[tuple[int, str, str]] = set()
+    for r in raw_rows:
+        eid = int(r["etf_id"])
+        slist = snap_dates_by_etf.get(eid)
+        if not slist or str(r["as_of_date"]) != slist[0][0]:
+            continue
+        ht = str(r["holding_type"])
+        tk_raw = str(r["ticker"] or "")
+        nm_norm = str(r["name"] or "").replace("臺", "台").upper()
+        is_foreign_etf = _is_foreign_equity_etf(str(r["etf_name"]), str(r["etf_market"]))
+
+        if ht == "EQUITY":
+            if effective_tm == "TW":
+                if _has_foreign_ticker_suffix(tk_raw):
+                    continue
+                if is_foreign_etf and norm_tw_name_terms and not any(nt in nm_norm for nt in norm_tw_name_terms):
+                    continue
+            elif effective_tm == "US":
+                is_us_holding = (
+                    str(r["constituent_key"]).startswith("US:")
+                    or tk_raw.strip().upper().endswith(" US")
+                    or str(r["etf_market"]).upper() == "US"
+                )
+                if not is_us_holding:
+                    continue
+
+        latest_hits.append(r)
+        if len(slist) > 1:
+            prev_keys.add((eid, slist[1][0], str(r["constituent_key"])))
+
+    # Batch-fetch previous-date holdings in ONE query per unique constituent key set
+    prev_map: dict[tuple[int, str, str], dict[str, Any]] = {}
+    if prev_keys:
+        by_ck = sorted({k[2] for k in prev_keys})
+        ph = ",".join("?" for _ in by_ck)
+        p_eids = sorted({k[0] for k in prev_keys})
+        ph_e = ",".join("?" for _ in p_eids)
+        for pr in conn.execute(
             f"""
-            SELECT * FROM holdings
-            WHERE etf_id = ? AND as_of_date = ?
-              AND ({' OR '.join(clauses)})
-            ORDER BY weight_pct DESC
+            SELECT etf_id, as_of_date, constituent_key, holding_type, weight_pct, shares, par_value
+            FROM holdings
+            WHERE etf_id IN ({ph_e}) AND constituent_key IN ({ph})
             """,
-            params,
-        ).fetchall()
-        for r in rows:
-            prev_row = None
-            if prev_dt:
-                prev_row = conn.execute(
-                    "SELECT weight_pct, shares, par_value FROM holdings WHERE etf_id = ? AND as_of_date = ? AND constituent_key = ?",
-                    (eid, prev_dt, r["constituent_key"]),
-                ).fetchone()
-            w_to = float(r["weight_pct"])
-            w_from = float(prev_row["weight_pct"]) if prev_row else None
-            q_to = _holding_qty(dict(r))
-            q_from = _holding_qty(dict(prev_row)) if prev_row else None
-            ck = str(r["constituent_key"])
-            ht = str(r["holding_type"])
-            tk_clean = str(r["ticker"] or "").strip().upper().split(" ")[0]
-            px_info = price_map.get(ck)
-            close_px = float(px_info[0]) if px_info else None
-            px_ccy = str(px_info[1]).upper() if px_info else str(r["currency"] or etf_ccy).upper()
+            [*p_eids, *by_ck],
+        ).fetchall():
+            key = (int(pr["etf_id"]), str(pr["as_of_date"]), str(pr["constituent_key"]))
+            if key in prev_keys:
+                prev_map[key] = dict(pr)
 
-            effective_qty = q_to
-            qty_is_estimated = False
-            if ht == "EQUITY" and (effective_qty is None or effective_qty <= 0):
-                if etf_aum and etf_aum > 0 and close_px and close_px > 0 and w_to > 0:
-                    aum_in_px_ccy = etf_aum
-                    if etf_ccy != px_ccy:
-                        aum_in_px_ccy = (etf_aum * fx_rate) if (etf_ccy == "USD" and px_ccy == "TWD") else (etf_aum / fx_rate)
-                    effective_qty = round((aum_in_px_ccy * w_to / 100.0) / close_px, 0)
-                    qty_is_estimated = True
+    matches: list[dict[str, Any]] = []
+    for r in latest_hits:
+        eid = int(r["etf_id"])
+        slist = snap_dates_by_etf[eid]
+        latest_dt = slist[0][0]
+        prev_dt = slist[1][0] if len(slist) > 1 else None
+        etf_aum = etf_aum_map.get(eid) or slist[0][1]
+        etf_ccy = str(r["etf_currency"] or ("TWD" if r["etf_market"] == "TW" else "USD")).upper()
 
-            row_issued = issued_map.get(tk_clean) if (ht == "EQUITY" and tk_clean) else None
-            pct_of_issued = (
-                round(effective_qty / row_issued * 100.0, 4)
-                if (effective_qty is not None and row_issued and row_issued > 0)
-                else None
-            )
-            est_mv = (
-                round(effective_qty * close_px, 2)
-                if (effective_qty is not None and close_px and close_px > 0)
-                else _safe_float(r["market_value"])
-            )
+        ck = str(r["constituent_key"])
+        prev_row = prev_map.get((eid, prev_dt, ck)) if prev_dt else None
+        w_to = float(r["weight_pct"])
+        w_from = float(prev_row["weight_pct"]) if prev_row else None
+        q_to = _holding_qty(dict(r))
+        q_from = _holding_qty(prev_row) if prev_row else None
+        ht = str(r["holding_type"])
+        tk_clean = str(r["ticker"] or "").strip().upper().split(" ")[0]
+        px_info = price_map.get(ck)
+        close_px = float(px_info[0]) if px_info else None
+        px_ccy = str(px_info[1]).upper() if px_info else str(r["currency"] or etf_ccy).upper()
 
-            matches.append(
-                {
-                    "etf_id": eid,
-                    "etf_symbol": e["symbol"],
-                    "etf_name": e["name"],
-                    "market": e["market"],
-                    "asset_class": e["asset_class"],
-                    "as_of_date": latest_dt,
-                    "prev_date": prev_dt,
-                    "constituent_key": ck,
-                    "ticker": r["ticker"],
-                    "name": r["name"],
-                    "holding_type": ht,
-                    "weight_pct": round(w_to, 4),
-                    "delta_weight_pct": round(w_to - w_from, 4) if w_from is not None else None,
-                    "qty": q_to,
-                    "effective_qty": effective_qty,
-                    "qty_is_estimated": qty_is_estimated,
-                    "delta_qty": round(q_to - q_from, 4) if (q_to is not None and q_from is not None) else None,
-                    "est_market_value": est_mv,
-                    "pct_of_issued": pct_of_issued,
-                    "issued_shares": row_issued,
-                    "coupon_rate": _safe_float(r["coupon_rate"]),
-                    "maturity_date": r["maturity_date"],
-                }
-            )
+        effective_qty = q_to
+        qty_is_estimated = False
+        if ht == "EQUITY" and (effective_qty is None or effective_qty <= 0):
+            if etf_aum and etf_aum > 0 and close_px and close_px > 0 and w_to > 0:
+                aum_in_px_ccy = etf_aum
+                if etf_ccy != px_ccy:
+                    aum_in_px_ccy = (etf_aum * fx_rate) if (etf_ccy == "USD" and px_ccy == "TWD") else (etf_aum / fx_rate)
+                effective_qty = round((aum_in_px_ccy * w_to / 100.0) / close_px, 0)
+                qty_is_estimated = True
+
+        row_issued = issued_map.get(tk_clean) if (ht == "EQUITY" and tk_clean and not _has_foreign_ticker_suffix(r["ticker"])) else None
+        if row_issued and _is_foreign_equity_etf(str(r["etf_name"]), str(r["etf_market"])) and norm_tw_name_terms:
+            nm_norm = str(r["name"] or "").replace("臺", "台").upper()
+            if not any(nt in nm_norm for nt in norm_tw_name_terms):
+                row_issued = None
+        pct_of_issued = (
+            round(effective_qty / row_issued * 100.0, 4)
+            if (effective_qty is not None and row_issued and row_issued > 0)
+            else None
+        )
+        est_mv = (
+            round(effective_qty * close_px, 2)
+            if (effective_qty is not None and close_px and close_px > 0)
+            else _safe_float(r["market_value"])
+        )
+
+        matches.append(
+            {
+                "etf_id": eid,
+                "etf_symbol": r["etf_symbol"],
+                "etf_name": r["etf_name"],
+                "market": r["etf_market"],
+                "asset_class": r["etf_asset_class"],
+                "as_of_date": latest_dt,
+                "prev_date": prev_dt,
+                "constituent_key": ck,
+                "ticker": r["ticker"],
+                "name": r["name"],
+                "holding_type": ht,
+                "weight_pct": round(w_to, 4),
+                "delta_weight_pct": round(w_to - w_from, 4) if w_from is not None else None,
+                "qty": q_to,
+                "effective_qty": effective_qty,
+                "qty_is_estimated": qty_is_estimated,
+                "delta_qty": round(q_to - q_from, 4) if (q_to is not None and q_from is not None) else None,
+                "est_market_value": est_mv,
+                "pct_of_issued": pct_of_issued,
+                "issued_shares": row_issued,
+                "coupon_rate": _safe_float(r["coupon_rate"]),
+                "maturity_date": r["maturity_date"],
+            }
+        )
     matches.sort(key=lambda x: x["weight_pct"], reverse=True)
 
     # Compute aggregated ownership summary for the primary equity target
@@ -1023,7 +1145,7 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
         p_px_info = price_map.get(primary_key)
         p_price = float(p_px_info[0]) if p_px_info else None
         p_ccy = str(p_px_info[1]).upper() if p_px_info else ("TWD" if p_market == "TW" else "USD")
-        p_issued = issued_map.get(p_ticker) if p_ticker else None
+        p_issued = issued_map.get(p_ticker) if (p_ticker and not _has_foreign_ticker_suffix(ref.get("ticker"))) else None
 
         seen_etfs: set[int] = set()
         exact_etf_count = 0
@@ -1073,11 +1195,19 @@ def compute_reverse_lookup(conn: sqlite3.Connection, query: str) -> dict[str, An
             "total_est_market_value": round(total_combined_shares * p_price, 2) if (p_price and p_price > 0) else None,
         }
 
-    return {"query": q, "total": len(matches), "summary": summary, "matches": matches}
+    return {"query": q, "target_market": effective_tm, "total": len(matches), "summary": summary, "matches": matches}
 
 
 def compute_resonance(
-    conn: sqlite3.Connection, market: str = "ALL", lookback_days: int = 14
+    conn: sqlite3.Connection,
+    market: str = "ALL",
+    lookback_days: int = 14,
+    etf_symbols: list[str] | None = None,
+    holding_type: str = "ALL",
+    min_etf_count: int = 1,
+    sort_by: str = "etf_count",
+    keyword: str = "",
+    limit: int = 30,
 ) -> dict[str, Any]:
     cutoff = (datetime.now().date() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     sql = "SELECT * FROM etfs WHERE is_active = 1"
@@ -1085,11 +1215,19 @@ def compute_resonance(
     if market in ("TW", "US"):
         sql += " AND market = ?"
         params.append(market)
+    if etf_symbols:
+        syms_up = [s.strip().upper() for s in etf_symbols if s.strip()]
+        if syms_up:
+            ph = ",".join("?" for _ in syms_up)
+            sql += f" AND UPPER(symbol) IN ({ph})"
+            params.extend(syms_up)
     etfs = conn.execute(sql, params).fetchall()
 
     buy_agg: dict[str, dict[str, Any]] = {}
     sell_agg: dict[str, dict[str, Any]] = {}
     compared_etfs = 0
+    ht_filter = (holding_type or "ALL").upper()
+    kw = (keyword or "").strip().lower()
 
     for e in etfs:
         eid = int(e["id"])
@@ -1106,6 +1244,11 @@ def compute_resonance(
         for item in diff["items"]:
             st = item["status"]
             ck = item["constituent_key"]
+            it_ht = str(item["holding_type"] or "").upper()
+            if ht_filter in ("EQUITY", "BOND") and it_ht != ht_filter:
+                continue
+            if kw and kw not in f"{item['ticker'] or ''} {item['name'] or ''}".lower():
+                continue
             if st in ("NEW", "INCREASED", "ACTIVE_INCREASED"):
                 bucket = buy_agg.setdefault(
                     ck,
@@ -1123,7 +1266,7 @@ def compute_resonance(
                 bucket["etf_count"] += 1
                 bucket["total_est_flow_twd"] += item["est_flow_twd"] or 0.0
                 bucket["avg_delta_weight_pct"] += item["delta_weight_pct"]
-                bucket["etfs"].append({"symbol": e["symbol"], "status": st, "delta_weight_pct": item["delta_weight_pct"], "est_flow_twd": item["est_flow_twd"]})
+                bucket["etfs"].append({"symbol": e["symbol"], "market": e["market"], "status": st, "delta_weight_pct": item["delta_weight_pct"], "est_flow_twd": item["est_flow_twd"]})
             elif st in ("REMOVED", "DECREASED", "ACTIVE_DECREASED"):
                 bucket = sell_agg.setdefault(
                     ck,
@@ -1141,24 +1284,32 @@ def compute_resonance(
                 bucket["etf_count"] += 1
                 bucket["total_est_flow_twd"] += item["est_flow_twd"] or 0.0
                 bucket["avg_delta_weight_pct"] += item["delta_weight_pct"]
-                bucket["etfs"].append({"symbol": e["symbol"], "status": st, "delta_weight_pct": item["delta_weight_pct"], "est_flow_twd": item["est_flow_twd"]})
+                bucket["etfs"].append({"symbol": e["symbol"], "market": e["market"], "status": st, "delta_weight_pct": item["delta_weight_pct"], "est_flow_twd": item["est_flow_twd"]})
 
-    def finalize(d: dict[str, dict[str, Any]], reverse_flow: bool) -> list[dict[str, Any]]:
+    def finalize(d: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
         for v in d.values():
+            if v["etf_count"] < min_etf_count:
+                continue
             if v["etf_count"] > 0:
                 v["avg_delta_weight_pct"] = round(v["avg_delta_weight_pct"] / v["etf_count"], 4)
                 v["total_est_flow_twd"] = round(v["total_est_flow_twd"], 2)
             out.append(v)
-        out.sort(key=lambda x: (x["etf_count"], abs(x["total_est_flow_twd"]) if reverse_flow else abs(x["avg_delta_weight_pct"])), reverse=True)
-        return out[:30]
+        if sort_by == "flow":
+            out.sort(key=lambda x: (abs(x["total_est_flow_twd"]), x["etf_count"]), reverse=True)
+        else:
+            out.sort(key=lambda x: (x["etf_count"], abs(x["total_est_flow_twd"])), reverse=True)
+        return out[:limit]
 
     return {
         "market": market,
         "lookback_days": lookback_days,
+        "holding_type": ht_filter,
+        "min_etf_count": min_etf_count,
+        "sort_by": sort_by,
         "compared_etfs": compared_etfs,
-        "consensus_buys": finalize(buy_agg, True),
-        "consensus_sells": finalize(sell_agg, True),
+        "consensus_buys": finalize(buy_agg),
+        "consensus_sells": finalize(sell_agg),
     }
 
 

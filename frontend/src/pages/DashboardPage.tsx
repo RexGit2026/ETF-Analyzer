@@ -11,6 +11,16 @@ import type { AlertEvent, EtfItem, SyncStatus, WatchlistGroup } from '../types'
 
 type SortField = 'symbol' | 'latest_aum_native' | 'latest_nav' | 'latest_premium_discount_pct' | 'latest_daily_flow_native' | 'total_holdings' | 'latest_date'
 
+const DASHBOARD_STATE_KEY = 'etf_dashboard_ui_state_v1'
+function readSavedDashboardState(): Record<string, any> {
+  try {
+    const raw = sessionStorage.getItem(DASHBOARD_STATE_KEY)
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
+
 export function DashboardPage({
   etfs,
   syncStatus,
@@ -27,15 +37,18 @@ export function DashboardPage({
   onOpenDetail: (id: number) => void
 }) {
   const { deltaTextClass, upText, downText } = useTheme()
-  const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>('ALL')
-  const [classFilter, setClassFilter] = useState<'ALL' | 'EQUITY' | 'BOND'>('ALL')
-  const [hideFutures, setHideFutures] = useState(false)
+  const initialUi = useMemo(() => readSavedDashboardState(), [])
+  const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>(initialUi.marketFilter || 'ALL')
+  const [classFilter, setClassFilter] = useState<'ALL' | 'EQUITY' | 'BOND'>(initialUi.classFilter || 'ALL')
+  const [hideFutures, setHideFutures] = useState<boolean>(Boolean(initialUi.hideFutures))
   const [groups, setGroups] = useState<WatchlistGroup[]>([])
-  const [activeGroupId, setActiveGroupId] = useState<string>('ALL')
+  const [activeGroupId, setActiveGroupId] = useState<string>(initialUi.activeGroupId || 'ALL')
   const [managerOpen, setManagerOpen] = useState(false)
-  const [sortField, setSortField] = useState<SortField>('symbol')
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
-  const [searchText, setSearchText] = useState('')
+  const [sortField, setSortField] = useState<SortField>(initialUi.sortField || 'symbol')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>(initialUi.sortDir || 'asc')
+  const [searchText, setSearchText] = useState<string>(initialUi.searchText || '')
+  const [leaderboardDays, setLeaderboardDays] = useState<number>(initialUi.leaderboardDays || 30)
+  const [leaderboardLimit, setLeaderboardLimit] = useState<5 | 10>(initialUi.leaderboardLimit === 10 ? 10 : 5)
   const [addOpen, setAddOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [leaderboard, setLeaderboard] = useState<any>(null)
@@ -44,9 +57,30 @@ export function DashboardPage({
   const [catalogBusy, setCatalogBusy] = useState(false)
   const [notice, setNotice] = useState('')
 
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        DASHBOARD_STATE_KEY,
+        JSON.stringify({
+          marketFilter,
+          classFilter,
+          hideFutures,
+          activeGroupId,
+          sortField,
+          sortDir,
+          searchText,
+          leaderboardDays,
+          leaderboardLimit,
+        }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [marketFilter, classFilter, hideFutures, activeGroupId, sortField, sortDir, searchText, leaderboardDays, leaderboardLimit])
+
   const loadWidgets = async () => {
     const [lbRes, evRes, wlRes] = await Promise.allSettled([
-      api.getAumLeaderboard('ALL', 30),
+      api.getAumLeaderboard('ALL', leaderboardDays),
       api.getAlertEvents(false),
       api.getWatchlists(),
     ])
@@ -57,7 +91,7 @@ export function DashboardPage({
 
   useEffect(() => {
     loadWidgets()
-  }, [etfs.length, syncStatus?.finished_at])
+  }, [etfs.length, syncStatus?.finished_at, leaderboardDays])
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) || null
   const groupNoteMap = useMemo(() => {
@@ -190,27 +224,68 @@ export function DashboardPage({
       )}
 
       {leaderboard && (leaderboard.inflows?.length > 0 || leaderboard.outflows?.length > 0) && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
-            <h3 className={`text-sm font-semibold flex items-center gap-1.5 mb-3 ${upText}`}><TrendingUp size={16} /> 近期淨申購吸金榜（TWD 換算）</h3>
-            <div className="space-y-2">
-              {(leaderboard.inflows || []).slice(0, 5).map((item: any) => (
-                <button key={item.etf_id} onClick={() => onOpenDetail(item.etf_id)} className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800/80">
-                  <span className="font-medium">{item.symbol} <span className="text-slate-500">{item.name}</span></span>
-                  <span className={`tabular-nums font-semibold ${upText}`}>{formatCompactCurrency(item.flow_contrib_twd, 'TWD', true)} ({formatPct(item.flow_contrib_pct, 2, true)})</span>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-500 font-medium mr-1">統計期間：</span>
+              {[1, 3, 5, 10, 30, 90].map((d) => (
+                <button
+                  key={d}
+                  onClick={() => setLeaderboardDays(d)}
+                  className={`px-2.5 py-1 rounded-lg font-medium transition ${
+                    leaderboardDays === d
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  近 {d} 日
+                </button>
+              ))}
+              {leaderboard.date_range?.from_date && leaderboard.date_range?.to_date && (
+                <span className="ml-2 text-slate-400">
+                  實際資料區間：{leaderboard.date_range.from_date} ~ {leaderboard.date_range.to_date}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1">
+              {[5, 10].map((n) => (
+                <button
+                  key={n}
+                  onClick={() => setLeaderboardLimit(n as 5 | 10)}
+                  className={`px-2 py-1 rounded-md border ${
+                    leaderboardLimit === n
+                      ? 'border-blue-500 bg-blue-500/15 text-blue-600 dark:text-blue-300 font-semibold'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-500'
+                  }`}
+                >
+                  前 {n} 名
                 </button>
               ))}
             </div>
           </div>
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
-            <h3 className={`text-sm font-semibold flex items-center gap-1.5 mb-3 ${downText}`}><TrendingDown size={16} /> 近期淨贖回失血榜（TWD 換算）</h3>
-            <div className="space-y-2">
-              {(leaderboard.outflows || []).slice(0, 5).map((item: any) => (
-                <button key={item.etf_id} onClick={() => onOpenDetail(item.etf_id)} className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800/80">
-                  <span className="font-medium">{item.symbol} <span className="text-slate-500">{item.name}</span></span>
-                  <span className={`tabular-nums font-semibold ${downText}`}>{formatCompactCurrency(item.flow_contrib_twd, 'TWD', true)} ({formatPct(item.flow_contrib_pct, 2, true)})</span>
-                </button>
-              ))}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
+              <h3 className={`text-sm font-semibold flex items-center gap-1.5 mb-3 ${upText}`}><TrendingUp size={16} /> 近期淨申購吸金榜（TWD 換算）</h3>
+              <div className="space-y-2">
+                {(leaderboard.inflows || []).slice(0, leaderboardLimit).map((item: any) => (
+                  <button key={item.etf_id} onClick={() => onOpenDetail(item.etf_id)} className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800/80">
+                    <span className="font-medium">{item.symbol} <span className="text-slate-500">{item.name}</span></span>
+                    <span className={`tabular-nums font-semibold ${upText}`}>{formatCompactCurrency(item.flow_contrib_twd, 'TWD', true)} ({formatPct(item.flow_contrib_pct, 2, true)})</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-4">
+              <h3 className={`text-sm font-semibold flex items-center gap-1.5 mb-3 ${downText}`}><TrendingDown size={16} /> 近期淨贖回失血榜（TWD 換算）</h3>
+              <div className="space-y-2">
+                {(leaderboard.outflows || []).slice(0, leaderboardLimit).map((item: any) => (
+                  <button key={item.etf_id} onClick={() => onOpenDetail(item.etf_id)} className="w-full flex items-center justify-between text-xs px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800/80">
+                    <span className="font-medium">{item.symbol} <span className="text-slate-500">{item.name}</span></span>
+                    <span className={`tabular-nums font-semibold ${downText}`}>{formatCompactCurrency(item.flow_contrib_twd, 'TWD', true)} ({formatPct(item.flow_contrib_pct, 2, true)})</span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>

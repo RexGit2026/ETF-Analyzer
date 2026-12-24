@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { Download, FolderInput, Plus, Save, Trash2 } from 'lucide-react'
+import { Download, FolderCog, FolderInput, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
 import { EtfSearchSelect } from '../components/EtfSearchSelect'
 import { EtfSelectorPanel } from '../components/EtfSelectorPanel'
+import { WatchlistManagerModal } from '../components/WatchlistManagerModal'
 import { OverlapHeatmapChart, SimpleBarChart, SimplePieChart } from '../components/charts/AnalysisCharts'
 import { formatCompactCurrency } from '../utils/format'
 import type { EtfItem, PortfolioItemInput, WatchlistGroup } from '../types'
@@ -10,6 +11,7 @@ import type { EtfItem, PortfolioItemInput, WatchlistGroup } from '../types'
 export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate: number }) {
   const [tab, setTab] = useState<'overlap' | 'portfolio'>('overlap')
   const [groups, setGroups] = useState<WatchlistGroup[]>([])
+  const [managerOpen, setManagerOpen] = useState(false)
 
   // Overlap state
   const [selectedIds, setSelectedIds] = useState<number[]>([])
@@ -107,6 +109,38 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
   useEffect(() => {
     if (tab === 'portfolio' && items.length > 0) calcPortfolio()
   }, [tab, displayCcy, excludeCash])
+
+  const handleSaveSelectedAsGroup = async () => {
+    if (selectedIds.length === 0) return
+    const name = prompt('請輸入新群組名稱（將儲存至群組與名單管理中心）：', '')
+    if (!name || !name.trim()) return
+    const chosen = selectedIds
+      .map((id) => etfs.find((e) => e.id === id))
+      .filter((e): e is EtfItem => Boolean(e))
+    const markets = new Set(chosen.map((e) => e.market))
+    const newGroup: WatchlistGroup = {
+      id: `custom_${Date.now()}`,
+      name: name.trim(),
+      market: markets.size === 1 ? (chosen[0].market as 'TW' | 'US') : 'MIX',
+      description: '由重疊度頁面快速建立',
+      is_preset: false,
+      items: chosen.map((e) => ({
+        symbol: e.symbol,
+        market: e.market,
+        name: e.name,
+        category: e.asset_class === 'BOND' ? '債券型' : '股票型',
+        note: '',
+      })),
+    }
+    const next = [...groups, newGroup]
+    setGroups(next)
+    try {
+      await api.saveWatchlists(next)
+      showPfMsg(`已建立新群組「${newGroup.name}」（${newGroup.items.length} 檔）`)
+    } catch (e: any) {
+      showPfMsg(`儲存群組失敗：${e.message}`)
+    }
+  }
 
   const handleSendToPortfolio = (ids: number[]) => {
     if (ids.length === 0) return
@@ -208,6 +242,8 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
             selectedIds={selectedIds}
             onChangeSelected={setSelectedIds}
             onSendToPortfolio={handleSendToPortfolio}
+            onOpenGroupManager={() => setManagerOpen(true)}
+            onSaveSelectedAsGroup={handleSaveSelectedAsGroup}
           />
 
           {overlapRes && overlapRes.etfs?.length >= 2 ? (
@@ -313,6 +349,12 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
                     <option key={g.id} value={g.id}>{g.name} ({g.items.length} 檔)</option>
                   ))}
                 </select>
+                <button
+                  onClick={() => setManagerOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <FolderCog size={12} /> 管理群組
+                </button>
               </div>
             </div>
 
@@ -430,6 +472,14 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
           )}
         </div>
       )}
+
+      <WatchlistManagerModal
+        open={managerOpen}
+        etfs={etfs}
+        groups={groups}
+        onClose={() => setManagerOpen(false)}
+        onChange={setGroups}
+      />
     </div>
   )
 }

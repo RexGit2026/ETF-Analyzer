@@ -437,6 +437,20 @@ def sync_us_prices_and_metrics(
     return prices_saved, metrics_saved
 
 
+METRIC_SOURCE_PRIORITY: dict[str, int] = {
+    "twse_mis_all_etf": 100,
+    "ezmoney_official": 90,
+    "yuanta_nuxt_daily": 85,
+    "ishares_csv": 85,
+    "ssga_xlsx": 85,
+    "vanguard_json": 85,
+    "ark_csv": 85,
+    "wantgoo_daily": 40,
+    "sec_nport": 30,
+    "yfinance": 20,
+}
+
+
 def upsert_etf_metric(conn: sqlite3.Connection, etf_id: int, metric: EtfMetricRecord) -> None:
     nav = metric.nav
     shares = metric.shares_outstanding
@@ -449,6 +463,38 @@ def upsert_etf_metric(conn: sqlite3.Connection, etf_id: int, metric: EtfMetricRe
     prem_disc = metric.premium_discount_pct
     if prem_disc is None and metric.market_price and nav and nav > 0:
         prem_disc = round((metric.market_price - nav) / nav * 100.0, 4)
+
+    new_prio = METRIC_SOURCE_PRIORITY.get(metric.source, 50)
+
+    # 1) Never allow a lower-authority source (e.g. wantgoo_daily) to overwrite official metrics (e.g. twse_mis_all_etf)
+    existing = conn.execute(
+        "SELECT source, aum_native FROM etf_daily_metrics WHERE etf_id = ? AND as_of_date = ?",
+        (etf_id, metric.as_of_date),
+    ).fetchone()
+    if existing:
+        old_prio = METRIC_SOURCE_PRIORITY.get(str(existing["source"] or ""), 50)
+        if old_prio > new_prio:
+            return
+
+    # 2) Guard against >5x single-day AUM spikes from non-official sources (e.g. parent-fund AUM on *K/*C share classes)
+    if new_prio < 90 and aum and aum > 0:
+        prev_row = conn.execute(
+            """
+            SELECT aum_native, source FROM etf_daily_metrics
+            WHERE etf_id = ? AND as_of_date != ? AND aum_native IS NOT NULL AND aum_native > 0
+            ORDER BY ABS(julianday(as_of_date) - julianday(?)) ASC
+            LIMIT 1
+            """,
+            (etf_id, metric.as_of_date, metric.as_of_date),
+        ).fetchone()
+        if prev_row and prev_row["aum_native"]:
+            ratio = float(aum) / float(prev_row["aum_native"])
+            if ratio > 5.0 or ratio < 0.2:
+                logger.warning(
+                    "Skipping outlier metric for etf_id=%s date=%s source=%s aum=%.2f (prev=%.2f, ratio=%.2fx)",
+                    etf_id, metric.as_of_date, metric.source, aum, prev_row["aum_native"], ratio,
+                )
+                return
 
     conn.execute(
         """
@@ -479,6 +525,51 @@ def upsert_etf_metric(conn: sqlite3.Connection, etf_id: int, metric: EtfMetricRe
             datetime.now().isoformat(timespec="seconds"),
         ),
     )
+
+
+def cleanup_corrupted_metrics(conn: sqlite3.Connection) -> int:
+    """Remove known corrupted secondary-source metrics (e.g. WantGoo parent AUM on *K/*C share classes and >5x outliers)."""
+    import statistics
+
+    removed = 0
+    # 1) Remove all wantgoo_daily metrics on foreign-currency secondary share classes (*K / *C)
+    cur = conn.execute(
+        """
+        DELETE FROM etf_daily_metrics
+        WHERE source = 'wantgoo_daily'
+          AND etf_id IN (SELECT id FROM etfs WHERE symbol LIKE '%K' OR symbol LIKE '%C')
+        """
+    )
+    removed += cur.rowcount or 0
+
+    # 2) Remove non-official metric rows whose AUM diverges >5x from the ETF's median AUM across other dates
+    rows = conn.execute(
+        "SELECT id, etf_id, aum_native, source FROM etf_daily_metrics WHERE aum_native IS NOT NULL AND aum_native > 0"
+    ).fetchall()
+    by_etf: dict[int, list[sqlite3.Row]] = {}
+    for r in rows:
+        by_etf.setdefault(int(r["etf_id"]), []).append(r)
+
+    bad_ids: list[int] = []
+    for eid, erows in by_etf.items():
+        if len(erows) < 2:
+            continue
+        official_aums = [float(r["aum_native"]) for r in erows if METRIC_SOURCE_PRIORITY.get(str(r["source"] or ""), 50) >= 85]
+        ref_vals = official_aums if official_aums else [float(r["aum_native"]) for r in erows]
+        med = statistics.median(ref_vals)
+        if med <= 0:
+            continue
+        for r in erows:
+            prio = METRIC_SOURCE_PRIORITY.get(str(r["source"] or ""), 50)
+            if prio < 90:
+                ratio = float(r["aum_native"]) / med
+                if ratio > 5.0 or ratio < 0.2:
+                    bad_ids.append(int(r["id"]))
+
+    if bad_ids:
+        conn.executemany("DELETE FROM etf_daily_metrics WHERE id = ?", [(i,) for i in bad_ids])
+        removed += len(bad_ids)
+    return removed
 
 
 def get_latest_price_map(conn: sqlite3.Connection, as_of_date: str | None = None) -> dict[str, tuple[float, str]]:

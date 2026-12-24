@@ -14,10 +14,12 @@ import {
 } from '../utils/exportExcel'
 import {
   computeStaticAumAttribution,
+  computeStaticAumLeaderboard,
   computeStaticBreakdown,
   computeStaticDiff,
   computeStaticOverlap,
   computeStaticPortfolioLookthrough,
+  computeStaticResonance,
   computeStaticReverseLookup,
   downloadDiffAsCsv,
   getManifest,
@@ -104,10 +106,7 @@ export const api = {
     return req<AumAttributionResponse>(`/api/analysis/etf/${etfId}/aum-attribution${qs ? `?${qs}` : ''}`)
   },
   getAumLeaderboard: async (market = 'ALL', lookbackDays = 30) => {
-    if (IS_STATIC_MODE) {
-      const r = await fetch(`${STATIC_BASE}aum_leaderboard.json`)
-      return r.json()
-    }
+    if (IS_STATIC_MODE) return computeStaticAumLeaderboard(lookbackDays)
     return req<any>(`/api/analysis/aum-leaderboard?market=${market}&lookback_days=${lookbackDays}`)
   },
   getHoldingHistory: async (etfId: number, constituentKey: string) => {
@@ -133,14 +132,33 @@ export const api = {
     IS_STATIC_MODE
       ? computeStaticOverlap(etfIds, excludeCash)
       : req<any>('/api/analysis/overlap', { method: 'POST', body: JSON.stringify({ etf_ids: etfIds, exclude_cash: excludeCash }) }),
-  reverseLookup: (q: string) =>
-    IS_STATIC_MODE ? computeStaticReverseLookup(q) : req<any>(`/api/analysis/reverse-lookup?q=${encodeURIComponent(q)}`),
-  getResonance: async (market = 'ALL', lookbackDays = 14) => {
-    if (IS_STATIC_MODE) {
-      const r = await fetch(`${STATIC_BASE}resonance.json`)
-      return r.json()
-    }
-    return req<any>(`/api/analysis/resonance?market=${market}&lookback_days=${lookbackDays}`)
+  reverseLookup: (q: string, targetMarket: 'AUTO' | 'TW' | 'US' | 'ALL' = 'AUTO') =>
+    IS_STATIC_MODE
+      ? computeStaticReverseLookup(q, targetMarket)
+      : req<any>(`/api/analysis/reverse-lookup?q=${encodeURIComponent(q)}&target_market=${targetMarket}`),
+  getResonance: async (
+    marketOrOpts: string | {
+      market?: string
+      lookbackDays?: number
+      symbols?: string[]
+      holdingType?: string
+      minEtfCount?: number
+      sortBy?: 'etf_count' | 'flow'
+      keyword?: string
+    } = 'ALL',
+    lookbackDays = 14,
+  ) => {
+    const opts = typeof marketOrOpts === 'string' ? { market: marketOrOpts, lookbackDays } : marketOrOpts
+    if (IS_STATIC_MODE) return computeStaticResonance(opts)
+    const sp = new URLSearchParams()
+    sp.set('market', opts.market || 'ALL')
+    sp.set('lookback_days', String(opts.lookbackDays || 14))
+    if (opts.symbols && opts.symbols.length > 0) sp.set('symbols', opts.symbols.join(','))
+    if (opts.holdingType) sp.set('holding_type', opts.holdingType)
+    if (opts.minEtfCount) sp.set('min_etf_count', String(opts.minEtfCount))
+    if (opts.sortBy) sp.set('sort_by', opts.sortBy)
+    if (opts.keyword) sp.set('keyword', opts.keyword)
+    return req<any>(`/api/analysis/resonance?${sp.toString()}`)
   },
 
   getPortfolioNames: async (): Promise<Array<{ portfolio_name: string; item_count: number }>> => {

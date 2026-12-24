@@ -1,59 +1,138 @@
-import React, { useEffect, useState } from 'react'
-import { Download, Search, TrendingDown, TrendingUp } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { Download, RefreshCw, Search, TrendingDown, TrendingUp } from 'lucide-react'
 import { api } from '../api/client'
 import { useTheme } from '../contexts/ThemeContext'
 import { downloadReverseLookupXlsxClient } from '../utils/exportExcel'
 import { formatCompactCurrency, formatCompactQty, formatPct } from '../utils/format'
+import type { WatchlistGroup } from '../types'
 
 export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) => void }) {
   const { deltaTextClass, upText, downText } = useTheme()
+  const lookupSectionRef = useRef<HTMLElement>(null)
+
   const [query, setQuery] = useState('')
+  const [targetMarket, setTargetMarket] = useState<'AUTO' | 'TW' | 'US' | 'ALL'>('AUTO')
+  const [searching, setSearching] = useState(false)
+  const [lookupErr, setLookupErr] = useState('')
   const [lookupRes, setLookupRes] = useState<any>(null)
+
+  const [groups, setGroups] = useState<WatchlistGroup[]>([])
+  const [resGroupId, setResGroupId] = useState<string>('ALL')
   const [resMarket, setResMarket] = useState<'ALL' | 'TW' | 'US'>('ALL')
   const [lookback, setLookback] = useState(14)
+  const [resHoldingType, setResHoldingType] = useState<'ALL' | 'EQUITY' | 'BOND'>('ALL')
+  const [resMinCount, setResMinCount] = useState<number>(2)
+  const [resSortBy, setResSortBy] = useState<'etf_count' | 'flow'>('etf_count')
+  const [resKeyword, setResKeyword] = useState('')
+  const [resLoading, setResLoading] = useState(false)
   const [resonance, setResonance] = useState<any>(null)
 
-  const doSearch = async (qStr?: string) => {
+  useEffect(() => {
+    api.getWatchlists().then((r) => setGroups(r.groups || [])).catch(() => {})
+  }, [])
+
+  const doSearch = async (qStr?: string, tmOverride?: 'AUTO' | 'TW' | 'US' | 'ALL') => {
     const q = (qStr ?? query).trim()
     if (!q) return
-    const res = await api.reverseLookup(q)
-    setLookupRes(res)
+    setSearching(true)
+    setLookupErr('')
+    try {
+      const res = await api.reverseLookup(q, tmOverride ?? targetMarket)
+      setLookupRes(res)
+    } catch (err: any) {
+      setLookupErr(err.message || '查詢失敗')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  const jumpToLookup = (q: string) => {
+    setQuery(q)
+    doSearch(q)
+    lookupSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   useEffect(() => {
-    api.getResonance(resMarket, lookback).then(setResonance).catch(() => {})
-  }, [resMarket, lookback])
+    const activeGroup = resGroupId === 'ALL' ? null : groups.find((g) => g.id === resGroupId)
+    const symbols = activeGroup ? activeGroup.items.map((i) => i.symbol) : undefined
+    setResLoading(true)
+    api
+      .getResonance({
+        market: resMarket,
+        lookbackDays: lookback,
+        symbols,
+        holdingType: resHoldingType,
+        minEtfCount: resMinCount,
+        sortBy: resSortBy,
+        keyword: resKeyword,
+      })
+      .then(setResonance)
+      .catch(() => {})
+      .finally(() => setResLoading(false))
+  }, [resMarket, lookback, resGroupId, resHoldingType, resMinCount, resSortBy, resKeyword, groups])
 
   return (
     <div className="space-y-6">
       {/* Reverse Lookup */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-5 space-y-4">
+      <section ref={lookupSectionRef} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-925 p-5 space-y-4">
         <div>
           <h2 className="text-base font-semibold">個股 / 債券反向追蹤</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">輸入代號、名稱或 ISIN（如 2330、台積電、NVDA、Treasury），立即查詢哪些 ETF 持有該標的</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            輸入代號、名稱或 ISIN（如 2330、台積電、7751、NVDA、Treasury），立即查詢哪些 ETF 持有該標的、合計股數與占發行股份比例
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <div className="relative flex-1 min-w-[240px]">
+          <div className="relative flex-1 min-w-[220px]">
             <Search size={15} className="absolute left-3 top-2.5 text-slate-400" />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && doSearch()}
-              placeholder="輸入 2330 / 台積電 / NVDA / AAPL / US TREASURY..."
+              placeholder="輸入 2330 / 文曄 / 7751 / NVDA / AAPL / US TREASURY..."
               className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
             />
           </div>
-          <button onClick={() => doSearch()} className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium">
-            查詢
+          <select
+            value={targetMarket}
+            onChange={(e) => {
+              const nextTm = e.target.value as 'AUTO' | 'TW' | 'US' | 'ALL'
+              setTargetMarket(nextTm)
+              if (query.trim()) doSearch(query, nextTm)
+            }}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-medium"
+            title="防止不同市場相同數字代碼混淆（例如台股 7751 竑騰 vs 日股 7751 佳能）"
+          >
+            <option value="AUTO">自動防混淆</option>
+            <option value="TW">僅台股標的</option>
+            <option value="US">僅美股標的</option>
+            <option value="ALL">全部市場(含海外)</option>
+          </select>
+          <button
+            onClick={() => doSearch()}
+            disabled={searching}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium disabled:opacity-60"
+          >
+            {searching && <RefreshCw size={14} className="animate-spin" />}
+            {searching ? '查詢中...' : '查詢'}
           </button>
-          {['2330', 'NVDA', 'AAPL', 'TREASURY'].map((k) => (
+          {['2330', '3036', 'NVDA', 'AAPL', 'TREASURY'].map((k) => (
             <button key={k} onClick={() => { setQuery(k); doSearch(k) }} className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
               {k}
             </button>
           ))}
         </div>
 
-        {lookupRes && (
+        {searching && (
+          <div className="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-xs text-blue-600 dark:text-blue-300">
+            <RefreshCw size={13} className="animate-spin" />
+            正在比對全市場 ETF 持股資料，請稍候...
+          </div>
+        )}
+        {lookupErr && (
+          <div className="rounded-lg bg-rose-500/15 text-rose-500 px-3 py-2 text-xs">{lookupErr}</div>
+        )}
+
+        {lookupRes && !searching && (
           <div className="space-y-4">
             {lookupRes.summary && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -123,8 +202,13 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <div className="text-xs text-slate-500">
                   找到 <b>{lookupRes.total}</b> 筆持有「{lookupRes.query}」的 ETF 紀錄
+                  {lookupRes.target_market && (
+                    <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px]">
+                      過濾：{lookupRes.target_market === 'TW' ? '僅台股' : lookupRes.target_market === 'US' ? '僅美股' : '全部市場'}
+                    </span>
+                  )}
                   {lookupRes.summary?.multi_target && (
-                    <span className="ml-2 text-amber-500">（彙總卡僅統計出現最多的主標的：{lookupRes.summary.target_ticker} {lookupRes.summary.target_name}）</span>
+                    <span className="ml-2 text-amber-500">（彙總卡統計出現最多的主標的：{lookupRes.summary.target_ticker} {lookupRes.summary.target_name}）</span>
                   )}
                 </div>
                 {lookupRes.matches.length > 0 && (
@@ -195,14 +279,30 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold">多檔 ETF 共振買賣排行</h2>
-            <p className="text-xs text-slate-500">已納入比對的多期 ETF：{resonance?.compared_etfs ?? 0} 檔</p>
+            <h2 className="text-base font-semibold flex items-center gap-2">
+              多檔 ETF 共振買賣排行
+              {resLoading && <RefreshCw size={14} className="animate-spin text-blue-500" />}
+            </h2>
+            <p className="text-xs text-slate-500">
+              已納入比對的多期 ETF：{resonance?.compared_etfs ?? 0} 檔 · 點擊下方任一個股名稱可直接帶入上方反查明細
+            </p>
           </div>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select value={resGroupId} onChange={(e) => setResGroupId(e.target.value)} className="rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 px-2.5 py-1.5 font-medium">
+              <option value="ALL">群組：全部 ETF</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>群組：{g.name} ({g.items.length})</option>
+              ))}
+            </select>
             <select value={resMarket} onChange={(e) => setResMarket(e.target.value as any)} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5">
               <option value="ALL">全部市場</option>
               <option value="TW">台股</option>
               <option value="US">美股</option>
+            </select>
+            <select value={resHoldingType} onChange={(e) => setResHoldingType(e.target.value as any)} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5">
+              <option value="ALL">全部資產</option>
+              <option value="EQUITY">僅股票</option>
+              <option value="BOND">僅債券</option>
             </select>
             <select value={lookback} onChange={(e) => setLookback(Number(e.target.value))} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5">
               <option value={7}>近 7 天</option>
@@ -210,6 +310,22 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
               <option value={30}>近 30 天</option>
               <option value={90}>近 90 天</option>
             </select>
+            <select value={resMinCount} onChange={(e) => setResMinCount(Number(e.target.value))} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5">
+              <option value={1}>門檻：≥ 1 檔</option>
+              <option value={2}>門檻：≥ 2 檔</option>
+              <option value={3}>門檻：≥ 3 檔</option>
+              <option value={5}>門檻：≥ 5 檔</option>
+            </select>
+            <select value={resSortBy} onChange={(e) => setResSortBy(e.target.value as any)} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5">
+              <option value="etf_count">排序：依共振檔數</option>
+              <option value="flow">排序：依估計買賣金額</option>
+            </select>
+            <input
+              value={resKeyword}
+              onChange={(e) => setResKeyword(e.target.value)}
+              placeholder="篩選代號/名稱..."
+              className="w-32 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5"
+            />
           </div>
         </div>
 
@@ -221,20 +337,22 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
             <div className="space-y-2 max-h-[420px] overflow-y-auto">
               {(resonance?.consensus_buys || []).map((b: any) => (
                 <div key={b.constituent_key} className="rounded-lg bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">{b.ticker ? `${b.ticker} ` : ''}{b.name}</span>
-                    <span className={`font-semibold tabular-nums ${upText}`}>{b.etf_count} 檔同步買進</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <button onClick={() => jumpToLookup(b.ticker || b.name)} className="font-semibold text-left hover:text-blue-500 hover:underline">
+                      {b.ticker ? `${b.ticker} ` : ''}{b.name}
+                    </button>
+                    <span className={`font-semibold tabular-nums shrink-0 ${upText}`}>{b.etf_count} 檔同步買進</span>
                   </div>
-                  <div className="flex items-center justify-between text-slate-500">
+                  <div className="flex items-center justify-between text-slate-500 gap-2">
                     <div className="flex flex-wrap gap-1">
                       {b.etfs.map((x: any) => <span key={x.symbol} className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px]">{x.symbol}</span>)}
                     </div>
-                    <span className="tabular-nums">{b.total_est_flow_twd ? formatCompactCurrency(b.total_est_flow_twd, 'TWD', true) : ''}</span>
+                    <span className="tabular-nums shrink-0">{b.total_est_flow_twd ? formatCompactCurrency(b.total_est_flow_twd, 'TWD', true) : ''}</span>
                   </div>
                 </div>
               ))}
               {(!resonance?.consensus_buys || resonance.consensus_buys.length === 0) && (
-                <div className="text-xs text-slate-400 py-6 text-center">尚無多期比對資料可計算共振加碼（請每日累積或使用美股歷史回補）</div>
+                <div className="text-xs text-slate-400 py-6 text-center">無符合條件的共振加碼紀錄（可調降最少共振門檻或切換群組）</div>
               )}
             </div>
           </div>
@@ -246,20 +364,22 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
             <div className="space-y-2 max-h-[420px] overflow-y-auto">
               {(resonance?.consensus_sells || []).map((s: any) => (
                 <div key={s.constituent_key} className="rounded-lg bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">{s.ticker ? `${s.ticker} ` : ''}{s.name}</span>
-                    <span className={`font-semibold tabular-nums ${downText}`}>{s.etf_count} 檔同步減碼</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <button onClick={() => jumpToLookup(s.ticker || s.name)} className="font-semibold text-left hover:text-blue-500 hover:underline">
+                      {s.ticker ? `${s.ticker} ` : ''}{s.name}
+                    </button>
+                    <span className={`font-semibold tabular-nums shrink-0 ${downText}`}>{s.etf_count} 檔同步減碼</span>
                   </div>
-                  <div className="flex items-center justify-between text-slate-500">
+                  <div className="flex items-center justify-between text-slate-500 gap-2">
                     <div className="flex flex-wrap gap-1">
                       {s.etfs.map((x: any) => <span key={x.symbol} className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px]">{x.symbol}</span>)}
                     </div>
-                    <span className="tabular-nums">{s.total_est_flow_twd ? formatCompactCurrency(s.total_est_flow_twd, 'TWD', true) : ''}</span>
+                    <span className="tabular-nums shrink-0">{s.total_est_flow_twd ? formatCompactCurrency(s.total_est_flow_twd, 'TWD', true) : ''}</span>
                   </div>
                 </div>
               ))}
               {(!resonance?.consensus_sells || resonance.consensus_sells.length === 0) && (
-                <div className="text-xs text-slate-400 py-6 text-center">尚無多期比對資料可計算共振減碼</div>
+                <div className="text-xs text-slate-400 py-6 text-center">無符合條件的共振減碼紀錄（可調降最少共振門檻或切換群組）</div>
               )}
             </div>
           </div>

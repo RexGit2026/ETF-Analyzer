@@ -22,6 +22,19 @@ def evaluate_alerts_for_etf(conn: sqlite3.Connection, etf_id: int, from_date: st
     etf_symbol = diff["etf"]["symbol"]
     f_dt = diff["from_date"]
     t_dt = diff["to_date"]
+
+    # Skip noisy alert floods when migrating from monthly MoneyDJ fallback (no shares) to a live daily source
+    snap_srcs = {
+        str(r["as_of_date"]): str(r["source_name"] or "")
+        for r in conn.execute(
+            "SELECT as_of_date, source_name FROM snapshots WHERE etf_id = ? AND as_of_date IN (?, ?)",
+            (etf_id, f_dt, t_dt),
+        ).fetchall()
+    }
+    daily_sources = {"wantgoo_daily", "yuanta_nuxt_daily", "ezmoney_official"}
+    if snap_srcs.get(f_dt) == "moneydj_basic0007a" and snap_srcs.get(t_dt) in daily_sources:
+        return 0
+
     created = 0
     ts = now_iso()
 

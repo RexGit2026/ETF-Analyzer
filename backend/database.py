@@ -172,6 +172,7 @@ CREATE INDEX IF NOT EXISTS idx_holdings_etf_date ON holdings(etf_id, as_of_date)
 CREATE INDEX IF NOT EXISTS idx_holdings_constituent_date ON holdings(constituent_key, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_metrics_etf_date ON etf_daily_metrics(etf_id, as_of_date DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_events_read_created ON alert_events(is_read, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_events_dedup ON alert_events(rule_id, etf_id, from_date, to_date, constituent_key, event_type);
 CREATE INDEX IF NOT EXISTS idx_tw_stock_norm_name ON tw_stock_directory(norm_name);
 """
 
@@ -216,6 +217,12 @@ def init_db(db_path: Path | str | None = None, seed: bool = True) -> None:
         dir_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tw_stock_directory)").fetchall()}
         if "issued_shares" not in dir_cols:
             conn.execute("ALTER TABLE tw_stock_directory ADD COLUMN issued_shares REAL")
+        # Clean up known corrupted secondary-source metrics (e.g. WantGoo parent AUM on *K/*C share classes)
+        try:
+            from backend.services.market_data import cleanup_corrupted_metrics
+            cleanup_corrupted_metrics(conn)
+        except Exception:
+            pass
         if seed:
             _seed_defaults(conn)
 

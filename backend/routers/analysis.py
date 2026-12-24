@@ -92,15 +92,33 @@ def get_overlap(body: OverlapRequest) -> dict[str, Any]:
 
 
 @router.get("/reverse-lookup")
-def reverse_lookup(q: str = Query(default="", max_length=80)) -> dict[str, Any]:
+def reverse_lookup(
+    q: str = Query(default="", max_length=80),
+    target_market: str = Query(default="AUTO", pattern="^(AUTO|TW|US|ALL)$"),
+) -> dict[str, Any]:
     with db_session() as conn:
-        return compute_reverse_lookup(conn, q)
+        return compute_reverse_lookup(conn, q, target_market=target_market.upper())
 
 
 @router.get("/resonance")
 def get_resonance(
     market: str = "ALL",
     lookback_days: int = Query(default=14, ge=1, le=365),
+    symbols: str = Query(default=""),
+    holding_type: str = Query(default="ALL", pattern="^(ALL|EQUITY|BOND)$"),
+    min_etf_count: int = Query(default=1, ge=1, le=100),
+    sort_by: str = Query(default="etf_count", pattern="^(etf_count|flow)$"),
+    keyword: str = Query(default="", max_length=60),
 ) -> dict[str, Any]:
+    etf_syms = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
     with db_session() as conn:
-        return compute_resonance(conn, market=market.upper(), lookback_days=lookback_days)
+        return compute_resonance(
+            conn,
+            market=market.upper(),
+            lookback_days=lookback_days,
+            etf_symbols=etf_syms,
+            holding_type=holding_type.upper(),
+            min_etf_count=min_etf_count,
+            sort_by=sort_by,
+            keyword=keyword,
+        )

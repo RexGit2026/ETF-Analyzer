@@ -436,4 +436,149 @@ def test_multi_portfolio_crud(tmp_path: Path, monkeypatch):
         assert [x["portfolio_name"] for x in names_after] == ["成長股債組"]
 
 
+def test_metric_priority_and_cleanup(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "prio.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import EtfMetricRecord
+    from backend.adapters.tw_wantgoo import WantGooAdapter
+    from backend.services.market_data import cleanup_corrupted_metrics, upsert_etf_metric
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    # WantGoo must NOT emit metrics for foreign-currency secondary share classes (*K / *C)
+    wg = WantGooAdapter()
+    snap_k = wg.parse_json({
+        "date": 1797955200000,
+        "nav": {"navPerUnit": 195.65, "outstandingUnits": 1983540000, "totalNetAssets": 388087180370.0},
+        "stockHoldings": [{"stockCode": "2330", "stockName": "台積電", "shares": 100, "weight": 5.0}],
+    }, "00625K", "EQUITY")
+    assert snap_k.metrics is None and snap_k.aum_native is None
+
+    with db_session(db_file) as conn:
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        # Official TWSE metric
+        upsert_etf_metric(conn, id_0050, EtfMetricRecord(
+            as_of_date="2026-12-23", nav=90.0, shares_outstanding=1_000_000.0, aum_native=90_000_000.0, currency="TWD", source="twse_mis_all_etf"
+        ))
+        # Lower-authority WantGoo metric on same day must NOT overwrite official data
+        upsert_etf_metric(conn, id_0050, EtfMetricRecord(
+            as_of_date="2026-12-23", nav=999.0, shares_outstanding=9_000_000.0, aum_native=8_991_000_000.0, currency="TWD", source="wantgoo_daily"
+        ))
+        row = conn.execute("SELECT nav, aum_native, source FROM etf_daily_metrics WHERE etf_id=? AND as_of_date='2026-12-23'", (id_0050,)).fetchone()
+        assert row["source"] == "twse_mis_all_etf" and row["nav"] == pytest.approx(90.0)
+
+        # Next-day WantGoo >5x spike must be blocked
+        upsert_etf_metric(conn, id_0050, EtfMetricRecord(
+            as_of_date="2026-12-24", nav=900.0, shares_outstanding=9_000_000.0, aum_native=8_100_000_000.0, currency="TWD", source="wantgoo_daily"
+        ))
+        assert conn.execute("SELECT COUNT(*) FROM etf_daily_metrics WHERE etf_id=? AND as_of_date='2026-12-24'", (id_0050,)).fetchone()[0] == 0
+
+        # Simulate legacy corrupted row in DB and verify cleanup removes it
+        conn.execute(
+            "INSERT INTO etf_daily_metrics (etf_id, as_of_date, nav, shares_outstanding, aum_native, currency, source, fetched_at) "
+            "VALUES (?, '2026-12-22', 900.0, 9000000.0, 8100000000.0, 'TWD', 'wantgoo_daily', '2026-12-22T00:00:00')",
+            (id_0050,),
+        )
+        removed = cleanup_corrupted_metrics(conn)
+        assert removed == 1
+
+
+def test_reverse_lookup_cross_market_disambiguation(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "xmkt.db"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_reverse_lookup
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        conn.execute(
+            "INSERT INTO tw_stock_directory (ticker, name, norm_name, market, issued_shares, updated_at) "
+            "VALUES ('7751', '竑騰', '竑騰', 'TPEX', 100000000, '2026-12-24')"
+        )
+        conn.execute(
+            "INSERT INTO etfs (symbol, market, asset_class, name, issuer, currency, adapter_key, adapter_config_json, update_cadence, is_active, track_holdings, created_at) "
+            "VALUES ('00661', 'TW', 'EQUITY', '元大日經225', '元大投信', 'TWD', 'tw_yuanta', '{}', 'DAILY', 1, 1, '2026-12-24')"
+        )
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_00661 = int(conn.execute("SELECT id FROM etfs WHERE symbol='00661'").fetchone()["id"])
+
+        save_snapshot(conn, id_0050, SnapshotResult(
+            as_of_date="2026-12-24", source_name="wantgoo_daily",
+            holdings=[HoldingRecord("TW:7751", "EQUITY", "竑騰", 1.5, ticker="7751", shares=100000.0)],
+        ))
+        save_snapshot(conn, id_00661, SnapshotResult(
+            as_of_date="2026-12-24", source_name="moneydj_basic0007a",
+            holdings=[
+                HoldingRecord("TW:7751 JP", "EQUITY", "Canon Inc", 2.0, ticker="7751 JP", shares=5000.0),
+                HoldingRecord("TW:7751", "EQUITY", "佳能", 2.0, ticker="7751", shares=5000.0),
+            ],
+        ))
+
+        auto_res = compute_reverse_lookup(conn, "7751", target_market="AUTO")
+        assert auto_res["total"] == 1
+        assert auto_res["matches"][0]["etf_symbol"] == "0050"
+        assert auto_res["matches"][0]["name"] == "竑騰"
+
+        tw_name_res = compute_reverse_lookup(conn, "竑騰", target_market="TW")
+        assert tw_name_res["total"] == 1
+        assert tw_name_res["matches"][0]["etf_symbol"] == "0050"
+
+        all_res = compute_reverse_lookup(conn, "7751", target_market="ALL")
+        assert all_res["total"] == 2  # TW:7751 竑騰 + TW:7751 佳能 (numeric suffix '7751 JP' still blocked)
+
+
+def test_resonance_custom_filters_and_static_reverse_index(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "res.db"
+    out_dir = tmp_path / "static_out"
+    import backend.config as cfg
+    import backend.database as dbmod
+    from backend.adapters.base import EtfMetricRecord, HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_resonance
+    from backend.services.market_data import upsert_etf_metric
+
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    monkeypatch.setattr(dbmod, "DB_PATH", db_file)
+    init_db(db_file, seed=True)
+
+    with db_session(db_file) as conn:
+        id_0050 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"])
+        id_0056 = int(conn.execute("SELECT id FROM etfs WHERE symbol='0056'").fetchone()["id"])
+        for eid, s1, s2 in [(id_0050, 100000.0, 120000.0), (id_0056, 50000.0, 70000.0)]:
+            save_snapshot(conn, eid, SnapshotResult(
+                as_of_date="2026-12-20", source_name="wantgoo_daily",
+                holdings=[HoldingRecord("TW:2330", "EQUITY", "台積電", 10.0, ticker="2330", shares=s1)],
+            ))
+            save_snapshot(conn, eid, SnapshotResult(
+                as_of_date="2026-12-23", source_name="wantgoo_daily",
+                holdings=[HoldingRecord("TW:2330", "EQUITY", "台積電", 11.0, ticker="2330", shares=s2)],
+            ))
+            upsert_etf_metric(conn, eid, EtfMetricRecord(as_of_date="2026-12-20", nav=100.0, shares_outstanding=1e6, aum_native=1e8, currency="TWD", source="twse_mis_all_etf"))
+            upsert_etf_metric(conn, eid, EtfMetricRecord(as_of_date="2026-12-23", nav=101.0, shares_outstanding=1e6, aum_native=1.01e8, currency="TWD", source="twse_mis_all_etf"))
+
+        r_all = compute_resonance(conn, market="TW", lookback_days=30, holding_type="EQUITY", min_etf_count=2)
+        assert len(r_all["consensus_buys"]) == 1 and r_all["consensus_buys"][0]["etf_count"] == 2
+
+        r_one = compute_resonance(conn, market="TW", lookback_days=30, etf_symbols=["0050"], min_etf_count=1)
+        assert r_one["compared_etfs"] == 1 and r_one["consensus_buys"][0]["etf_count"] == 1
+
+        r_miss = compute_resonance(conn, market="TW", lookback_days=30, min_etf_count=3)
+        assert len(r_miss["consensus_buys"]) == 0
+
+    export_static_bundle(out_dir, db_path=db_file)
+    rev_idx = json.loads((out_dir / "reverse_index.json").read_text(encoding="utf-8"))
+    hit = next(x for x in rev_idx["items"] if x["sym"] == "0050" and x["ck"] == "TW:2330")
+    assert hit["dw"] == pytest.approx(1.0)
+    assert hit["dq"] == pytest.approx(20000.0)
+
+    lb = json.loads((out_dir / "aum_leaderboard.json").read_text(encoding="utf-8"))
+    assert "by_days" in lb and "1" in lb["by_days"] and "30" in lb["by_days"] and "90" in lb["by_days"]
+
+
 
