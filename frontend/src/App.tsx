@@ -106,6 +106,7 @@ export default function App() {
         <div className="p-5 border-b border-slate-200 dark:border-slate-800/80">
           <div className="text-sm font-bold tracking-wide text-blue-600 dark:text-blue-400">ETF ANALYZER</div>
           <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">台美股持股與規模拆解系統</div>
+          <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">Producer : Rex</div>
         </div>
         <nav className="flex-1 p-3 space-y-1">
           {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
