@@ -7,9 +7,10 @@ interface EChartBoxProps {
   height?: number | string
   className?: string
   onChartClick?: (params: any) => void
+  onLegendSelectChanged?: (selected: Record<string, boolean>) => void
 }
 
-export function EChartBox({ option, height = 320, className = '', onChartClick }: EChartBoxProps) {
+export function EChartBox({ option, height = 320, className = '', onChartClick, onLegendSelectChanged }: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)
   const { theme } = useTheme()
@@ -41,7 +42,15 @@ export function EChartBox({ option, height = 320, className = '', onChartClick }
       chart.off('click')
       chart.on('click', onChartClick)
     }
-  }, [option, onChartClick, theme])
+    chart.off('legendselectchanged')
+    if (onLegendSelectChanged) {
+      chart.on('legendselectchanged', (params: any) => {
+        if (params && params.selected) {
+          onLegendSelectChanged({ ...params.selected })
+        }
+      })
+    }
+  }, [option, onChartClick, onLegendSelectChanged, theme])
 
   return <div ref={containerRef} style={{ height }} className={`w-full ${className}`} />
 }

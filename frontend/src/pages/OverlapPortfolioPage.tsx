@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Download, FolderCog, FolderInput, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
+import { EtfPerformancePanel } from '../components/EtfPerformancePanel'
 import { EtfSearchSelect } from '../components/EtfSearchSelect'
 import { EtfSelectorPanel } from '../components/EtfSelectorPanel'
 import { WatchlistManagerModal } from '../components/WatchlistManagerModal'
@@ -9,7 +10,7 @@ import { formatCompactCurrency } from '../utils/format'
 import type { EtfItem, PortfolioItemInput, WatchlistGroup } from '../types'
 
 export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate: number }) {
-  const [tab, setTab] = useState<'overlap' | 'portfolio'>('overlap')
+  const [tab, setTab] = useState<'overlap' | 'portfolio' | 'performance'>('overlap')
   const [groups, setGroups] = useState<WatchlistGroup[]>([])
   const [managerOpen, setManagerOpen] = useState(false)
 
@@ -225,12 +226,15 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
 
   return (
     <div className="space-y-5">
-      <div className="flex gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
         <button onClick={() => setTab('overlap')} className={`px-4 py-2 rounded-lg text-sm font-medium ${tab === 'overlap' ? 'bg-blue-600 text-white' : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
           跨 ETF 持股重疊矩陣
         </button>
         <button onClick={() => setTab('portfolio')} className={`px-4 py-2 rounded-lg text-sm font-medium ${tab === 'portfolio' ? 'bg-blue-600 text-white' : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
           個人投資組合透視（跨幣別換算）
+        </button>
+        <button onClick={() => setTab('performance')} className={`px-4 py-2 rounded-lg text-sm font-medium ${tab === 'performance' ? 'bg-blue-600 text-white' : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>
+          ETF 績效比較
         </button>
       </div>
 
@@ -471,6 +475,15 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
             </>
           )}
         </div>
+      )}
+
+      {tab === 'performance' && (
+        <EtfPerformancePanel
+          etfs={etfs}
+          groups={groups}
+          fxRate={fxRate}
+          onOpenGroupManager={() => setManagerOpen(true)}
+        />
       )}
 
       <WatchlistManagerModal
