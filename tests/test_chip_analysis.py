@@ -6,6 +6,8 @@ from openpyxl import load_workbook
 
 from backend.main import app
 from backend.services.chip_analysis import (
+    _parse_moneydj_basic0003_nav,
+    _parse_moneydj_djbcd_nav,
     build_aligned_series,
     build_chip_payload,
     build_chip_workbook_bytes,
@@ -19,6 +21,7 @@ from backend.services.chip_analysis import (
 def _sample_dataset() -> dict:
     dates = [f"2026-12-{d:02d}" for d in range(1, 11)]
     price_map = {}
+    nav_map = {}
     insti_map = {}
     margin_map = {}
     sbl_map = {}
@@ -35,6 +38,7 @@ def _sample_dataset() -> dict:
             "volume": 10000.0 + i * 500.0,
             "amount_yi": round((10000.0 + i * 500.0) * px / 1e5, 4),
         }
+        nav_map[dt] = round(px - 0.5, 4)
         insti_map[dt] = {
             "foreign": {"buy": 3000.0, "sell": 1000.0, "net": 2000.0 if i % 2 == 0 else -500.0},
             "dealer": {"buy": 1500.0, "sell": 900.0, "net": 600.0, "self_net": 200.0, "hedge_net": 400.0},
@@ -68,6 +72,7 @@ def _sample_dataset() -> dict:
         "start_date": dates[0],
         "end_date": dates[-1],
         "price_by_date": price_map,
+        "nav_by_date": nav_map,
         "insti_by_date": insti_map,
         "creation_by_date": creation_map,
         "margin_by_date": margin_map,
@@ -133,6 +138,9 @@ def test_aligned_series_and_frvp_and_summary():
     # SBL ratio = sbl_short_balance / sbl_balance * 100
     expected_ratio = round(rows[-1]["sbl_short_balance"] / rows[-1]["sbl_balance"] * 100.0, 2)
     assert rows[-1]["sbl_ratio_pct"] == expected_ratio
+    # NAV and premium/discount alignment
+    assert rows[-1]["nav"] == 117.5
+    assert rows[-1]["premium_discount_pct"] == round((118.0 - 117.5) / 117.5 * 100.0, 2)
 
     frvp = compute_frvp(rows, 0, len(rows) - 1, bins=20)
     assert frvp["val"] <= frvp["poc_price"] <= frvp["vah"]
@@ -169,3 +177,55 @@ def test_chip_api_endpoint(monkeypatch):
     assert len(data["rows"]) == 10
     assert "creation_net" in data["rows"][0]
     assert "sbl_ratio_pct" in data["rows"][0]
+    assert "nav" in data["rows"][0]
+    assert "premium_discount_pct" in data["rows"][0]
+
+
+def test_moneydj_nav_parsers_and_split_guard():
+    # .djbcd format: whitespace-separated comma lists (YYYYMMDD + floats)
+    djbcd_txt = "20261221,20261222,20261223 190.15,191.20,192.05"
+    parsed_dj = _parse_moneydj_djbcd_nav(djbcd_txt)
+    assert parsed_dj == {
+        "2026-12-21": 190.15,
+        "2026-12-22": 191.20,
+        "2026-12-23": 192.05,
+    }
+
+    # Basic0003 HTML table format
+    html = """
+    <html><body>
+      <table>
+        <tr><th>日期</th><th>淨值</th><th>淨值漲跌</th><th>市價</th></tr>
+        <tr><td>2026/12/23</td><td>192.10</td><td>+0.85</td><td>192.30</td></tr>
+        <tr><td>2026/12/24</td><td>193.00</td><td>+0.90</td><td>192.80</td></tr>
+      </table>
+    </body></html>
+    """
+    parsed_html = _parse_moneydj_basic0003_nav(html)
+    assert parsed_html == {"2026-12-23": 192.10, "2026-12-24": 193.00}
+
+    # Side-by-side multi-pair table with ROC dates (115/12/xx -> 2026-12-xx)
+    multi_html = """
+    <html><body>
+      <table>
+        <tr><th>日期</th><th>淨值</th><th>日期</th><th>淨值</th></tr>
+        <tr><td>115/12/21</td><td>22.10</td><td>115/12/28</td><td>22.40</td></tr>
+        <tr><td>115/12/22</td><td>22.25</td><td>115/12/29</td><td>22.55</td></tr>
+      </table>
+    </body></html>
+    """
+    parsed_multi = _parse_moneydj_basic0003_nav(multi_html)
+    assert parsed_multi == {
+        "2026-12-21": 22.10,
+        "2026-12-22": 22.25,
+        "2026-12-28": 22.40,
+        "2026-12-29": 22.55,
+    }
+
+    # Split/unit mismatch guard (0.3 <= nav/close <= 3.0)
+    ds = _sample_dataset()
+    ds["nav_by_date"]["2026-12-01"] = 500.0  # 5x close -> rejected
+    rows = build_aligned_series(ds)
+    assert rows[0]["nav"] is None
+    assert rows[0]["premium_discount_pct"] is None
+    assert rows[-1]["nav"] == 117.5

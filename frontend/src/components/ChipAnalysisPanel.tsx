@@ -25,7 +25,7 @@ const MA_DEFS = [
 ] as const
 
 const PANEL_DEFS: Array<{ id: PanelId; title: string; dual: boolean; defaultH: number }> = [
-  { id: 'kline', title: '1. K線 + 均線 (5/10/20/60/120/240) + FRVP', dual: false, defaultH: 380 },
+  { id: 'kline', title: '1. K線 + 均線 (5/10/20/60/120/240) + 淨值 + FRVP', dual: false, defaultH: 380 },
   { id: 'volume', title: '2. 成交量', dual: false, defaultH: 135 },
   { id: 'foreign', title: '3. 外資', dual: true, defaultH: 175 },
   { id: 'creation', title: '4. 贖回/申購', dual: true, defaultH: 175 },
@@ -269,8 +269,8 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
   const downHex = colorScheme === 'tw_red_up' ? '#16a34a' : '#dc2626'
   const upBarHex = colorScheme === 'tw_red_up' ? '#ef4444' : '#22c55e'
   const downBarHex = colorScheme === 'tw_red_up' ? '#16a34a' : '#ef4444'
-  const upBarSoft = colorScheme === 'tw_red_up' ? 'rgba(239,68,68,0.72)' : 'rgba(34,197,94,0.72)'
-  const downBarSoft = colorScheme === 'tw_red_up' ? 'rgba(22,163,74,0.72)' : 'rgba(239,68,68,0.72)'
+  const upBarNetSoft = colorScheme === 'tw_red_up' ? 'rgba(239,68,68,0.52)' : 'rgba(34,197,94,0.52)'
+  const downBarNetSoft = colorScheme === 'tw_red_up' ? 'rgba(22,163,74,0.52)' : 'rgba(239,68,68,0.52)'
   const axisTextHex = isDark ? '#94a3b8' : '#475569'
   const legendTextHex = isDark ? '#cbd5e1' : '#334155'
   const splitLineHex = isDark ? 'rgba(148,163,184,0.12)' : '#f1f5f9'
@@ -288,6 +288,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
   const [exporting, setExporting] = useState(false)
 
   const [maVisible, setMaVisible] = useState<Record<number, boolean>>({ 5: true, 10: true, 20: true, 60: true, 120: true, 240: true })
+  const [navVisible, setNavVisible] = useState(true)
   const [frvpEnabled, setFrvpEnabled] = useState(true)
   const [frvpBins, setFrvpBins] = useState(40)
   const [frvpStartDate, setFrvpStartDate] = useState('')
@@ -766,7 +767,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
     ]
     const baseLegend: echarts.LegendComponentOption = {
       top: 2,
-      left: GRID_LEFT,
+      left: GRID_LEFT + 56,
       itemWidth: 14,
       itemHeight: 8,
       itemGap: 10,
@@ -852,6 +853,21 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
             itemStyle: { color: m.color },
           })
         })
+        const navValidCount = rows.reduce((acc, r) => acc + (r.nav != null ? 1 : 0), 0)
+        const showNavSeries = navVisible && navValidCount > 0
+        if (showNavSeries) {
+          series.push({
+            name: '淨值',
+            type: 'line',
+            data: rows.map((r) => r.nav),
+            connectNulls: true,
+            showSymbol: navValidCount <= 20,
+            symbolSize: 5,
+            z: 5,
+            lineStyle: { width: 2, color: '#06b6d4' },
+            itemStyle: { color: '#06b6d4' },
+          })
+        }
         if (frvp && frvp.maxBinVol > 0) {
           series.push({
             name: 'FRVP',
@@ -902,7 +918,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
             backgroundColor: 'transparent',
             animation: false,
             grid: baseGrid,
-            legend: { ...baseLegend, data: ['K線', ...MA_DEFS.filter((m) => maVisible[m.p]).map((m) => m.label)] },
+            legend: { ...baseLegend, data: ['K線', ...MA_DEFS.filter((m) => maVisible[m.p]).map((m) => m.label), ...(showNavSeries ? ['淨值'] : [])] },
             axisPointer: { link: [{ xAxisIndex: 'all' }] },
             tooltip: {
               trigger: 'axis',
@@ -913,6 +929,9 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
                 const r = rows[params[0].dataIndex]
                 if (!r) return ''
                 const cCls = r.change > 0 ? upHex : r.change < 0 ? downHex : legendTextHex
+                const navLine = r.nav != null
+                  ? `<div style="line-height:1.45;">${mkSwatch('#06b6d4', 'line')}淨值：<strong style="color:#06b6d4;">${fmtN(r.nav, 2)}</strong>${r.premium_discount_pct != null ? `（折溢價 ${fmtSigned(r.premium_discount_pct, 2, '%')}）` : ''}</div>`
+                  : ''
                 const maLines = MA_DEFS.filter((m) => maVisible[m.p] && r[`ma${m.p}`] != null)
                   .map((m) => `<div style="line-height:1.45;">${mkSwatch(m.color, 'line')}${m.label}：<strong style="color:${m.color};">${fmtN(r[`ma${m.p}`] as number, 2)}</strong></div>`)
                   .join('')
@@ -920,6 +939,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
                   <div style="font-weight:700;margin-bottom:2px;">${r.date}</div>
                   <div>${mkSwatch(r.close >= r.open ? upHex : downHex, 'bar')}K線：開 ${fmtN(r.open, 2)} ｜ 高 ${fmtN(r.high, 2)} ｜ 低 ${fmtN(r.low, 2)} ｜ 收 <strong style="color:${cCls};">${fmtN(r.close, 2)}</strong></div>
                   <div>漲跌：<span style="color:${cCls};font-weight:700;">${fmtSigned(r.change, 2)} (${fmtSigned(r.change_pct, 2, '%')})</span> ｜ 量 ${fmtInt(r.volume)} ${unitLabelShort}</div>
+                  ${navLine}
                   ${maLines}
                 </div>`
               },
@@ -979,7 +999,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
 
     // Tracks 3, 4, 5, 6: Dual-mode panels (foreign, creation, dealer, margin)
     // Mode 1: 淨額(條, LHS) + 累積(折線, RHS)
-    // Mode 2: 買進(條, LHS) + 賣出(條, LHS) + 淨額(折線, RHS)
+    // Mode 2: 買進(折線, LHS) + 賣出(折線, LHS) + 淨額(條, RHS)
     const dualConfigs: Array<{ id: DualPanelId; prefix: string; buyLbl: string; sellLbl: string; netLbl: string; cumLbl: string }> = [
       { id: 'foreign', prefix: 'foreign', buyLbl: '買進', sellLbl: '賣出', netLbl: '買賣超', cumLbl: '累積買賣超' },
       { id: 'creation', prefix: 'creation', buyLbl: '申購', sellLbl: '贖回', netLbl: '淨申贖', cumLbl: '累積淨申贖' },
@@ -1028,32 +1048,33 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
             ]
           : [
               {
-                name: buyLbl,
+                name: netLbl,
                 type: 'bar',
+                yAxisIndex: 1,
+                z: 1,
+                data: netData.map((v) => ({ value: v, itemStyle: { color: (v ?? 0) >= 0 ? upBarNetSoft : downBarNetSoft } })),
+              },
+              {
+                name: buyLbl,
+                type: 'line',
                 yAxisIndex: 0,
-                z: 2,
-                barGap: '10%',
+                z: 3,
+                showSymbol: false,
+                connectNulls: true,
                 data: buyData,
-                itemStyle: { color: upBarSoft },
+                lineStyle: { width: 1.8, color: upBarHex },
+                itemStyle: { color: upBarHex },
               },
               {
                 name: sellLbl,
-                type: 'bar',
-                yAxisIndex: 0,
-                z: 2,
-                data: sellData,
-                itemStyle: { color: downBarSoft },
-              },
-              {
-                name: netLbl,
                 type: 'line',
-                yAxisIndex: 1,
-                z: 4,
+                yAxisIndex: 0,
+                z: 3,
                 showSymbol: false,
                 connectNulls: true,
-                data: netData,
-                lineStyle: { width: 1.9, color: '#f59e0b' },
-                itemStyle: { color: '#f59e0b' },
+                data: sellData,
+                lineStyle: { width: 1.8, color: downBarHex },
+                itemStyle: { color: downBarHex },
               },
             ]
 
@@ -1102,9 +1123,9 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
                 html += `<div>${mkSwatch('#3b82f6', 'line')}${cumLbl}：<strong>${fmtSigned(cu, 0)}</strong> ${unitLabelShort}</div>`
                 html += `<div style="color:${axisTextHex};">${buyLbl} ${fmtN(b, 0)} ｜ ${sellLbl} ${fmtN(s, 0)} ${unitLabelShort}</div>`
               } else {
-                html += `<div>${mkSwatch(upBarSoft, 'bar')}${buyLbl}：<strong>${fmtN(b, 0)}</strong> ${unitLabelShort}</div>`
-                html += `<div>${mkSwatch(downBarSoft, 'bar')}${sellLbl}：<strong>${fmtN(s, 0)}</strong> ${unitLabelShort}</div>`
-                html += `<div>${mkSwatch('#f59e0b', 'line')}${netLbl}：<strong style="color:${nClr};">${fmtSigned(n, 0)}</strong> ${unitLabelShort}</div>`
+                html += `<div>${mkSwatch(upBarHex, 'line')}${buyLbl}：<strong>${fmtN(b, 0)}</strong> ${unitLabelShort}</div>`
+                html += `<div>${mkSwatch(downBarHex, 'line')}${sellLbl}：<strong>${fmtN(s, 0)}</strong> ${unitLabelShort}</div>`
+                html += `<div>${mkSwatch((n ?? 0) >= 0 ? upBarHex : downBarHex, 'bar')}${netLbl}：<strong style="color:${nClr};">${fmtSigned(n, 0)}</strong> ${unitLabelShort}</div>`
                 html += `<div style="color:${axisTextHex};">累積：${fmtSigned(cu, 0)} ${unitLabelShort}</div>`
               }
               if (id === 'creation' && r.issued_lots != null) {
@@ -1199,6 +1220,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
     isDark,
     colorScheme,
     maVisible,
+    navVisible,
     frvpEnabled,
     frvpBins,
     frvpStartDate,
@@ -1376,6 +1398,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
   }, [payload, zoomRange, getVisibleIndexBounds])
 
   const lastRow = payload?.rows?.length ? payload.rows[payload.rows.length - 1] : null
+  const navCount = useMemo(() => (payload?.rows || []).reduce((acc, r) => acc + (r.nav != null ? 1 : 0), 0), [payload])
   const [visStartIdx, visEndIdx] = payload?.rows?.length ? getVisibleIndexBounds(payload.rows, zoomRange) : [0, 0]
   const unitLabel = tableUnit === 'lots' ? '張數' : tableUnit === 'pct_vol' ? '占成交量%' : '估算億元'
 
@@ -1592,6 +1615,19 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
                               {m.label}
                             </label>
                           ))}
+                          <label
+                            className="inline-flex items-center gap-1 cursor-pointer select-none"
+                            style={{ color: '#06b6d4' }}
+                            title={payload && navCount === 0 ? '目前未載入淨值資料；若剛更新程式請重啟本機後端，或點右上角「重抓」' : '顯示 ETF 淨值線 (NAV)'}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={navVisible}
+                              onChange={(e) => setNavVisible(e.target.checked)}
+                              className="rounded"
+                            />
+                            淨值{payload && navCount === 0 ? '(無資料)' : ''}
+                          </label>
                         </div>
                         <div className="inline-flex flex-wrap items-center gap-1.5 bg-blue-500/10 border border-blue-500/30 rounded px-2 py-0.5 text-[11px]">
                           <label className="inline-flex items-center gap-1 cursor-pointer font-bold text-blue-600 dark:text-blue-300">
@@ -1683,7 +1719,7 @@ export function ChipAnalysisPanel({ etf }: { etf: EtfItem }) {
                                 : 'text-slate-500 dark:text-slate-400'
                             }`}
                           >
-                            模式2: 買賣條+淨額線
+                            模式2: 買賣線+淨額條
                           </button>
                         </div>
                       </>

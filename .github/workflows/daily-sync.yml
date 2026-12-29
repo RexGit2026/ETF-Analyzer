@@ -10,8 +10,8 @@ on:
       - "data/etf_analyzer.db"
       - ".github/workflows/daily-sync.yml"
   schedule:
-    # 台股盤後：週一至週五 18:00 (TST) = 10:00 (UTC)
-    - cron: "0 10 * * 1-5"
+    # 台股盤後：週一至週五 21:00 (TST) = 13:00 (UTC)（待投信與玩股網完成當日持股公告）
+    - cron: "0 13 * * 1-5"
     # 美股盤後：週二至週六 08:00 (TST) = 00:00 (UTC)
     - cron: "0 0 * * 2-6"
   workflow_dispatch:
@@ -62,6 +62,7 @@ jobs:
         if: github.event_name != 'push'
         run: |
           if [ -f data/etf_analyzer.db ]; then
+            python -c "import sqlite3; c=sqlite3.connect('data/etf_analyzer.db'); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()"
             SIZE_MB=$(du -m data/etf_analyzer.db | cut -f1)
             echo "Database size: ${SIZE_MB} MB"
             if [ "$SIZE_MB" -lt 90 ]; then

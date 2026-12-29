@@ -16,10 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from backend.adapters.base import parse_date_str
 from backend.config import DATA_DIR, DEFAULT_USER_AGENT
 from backend.database import get_settings_map
 
@@ -388,7 +390,7 @@ def _fetch_fm_shareholding(symbol: str, start_date: str, end_date: str, token: s
 def _load_db_etf_metrics(conn: sqlite3.Connection, etf_id: int) -> dict[str, dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT as_of_date, shares_outstanding, unit_change, source
+        SELECT as_of_date, nav, shares_outstanding, unit_change, source
         FROM etf_daily_metrics
         WHERE etf_id = ?
         ORDER BY as_of_date ASC
@@ -398,10 +400,141 @@ def _load_db_etf_metrics(conn: sqlite3.Connection, etf_id: int) -> dict[str, dic
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
         out[str(r["as_of_date"])] = {
+            "nav": _to_float(r["nav"]),
             "shares_outstanding": _to_float(r["shares_outstanding"]),
             "unit_change": _to_float(r["unit_change"]),
             "source": str(r["source"] or ""),
         }
+    return out
+
+
+def _parse_moneydj_djbcd_nav(text: str) -> dict[str, float]:
+    """Parse MoneyDJ .djbcd plain-text payload (space-separated comma lists) into {YYYY-MM-DD: nav}."""
+    if not text or len(text) < 10:
+        return {}
+    fields = re.split(r"\s+", text.strip())
+    if len(fields) < 2:
+        return {}
+    raw_dates = [d.strip() for d in fields[0].split(",") if d.strip()]
+    raw_vals = [v.strip() for v in fields[1].split(",") if v.strip()]
+    if not raw_dates or len(raw_dates) != len(raw_vals):
+        return {}
+    out: dict[str, float] = {}
+    for rd, rv in zip(raw_dates, raw_vals):
+        if re.match(r"^\d{8}$", rd):
+            iso = f"{rd[:4]}-{rd[4:6]}-{rd[6:8]}"
+        elif re.match(r"^\d{4}[/\-]\d{1,2}[/\-]\d{1,2}$", rd):
+            iso = _normalize_date_str(rd)
+        else:
+            return {}
+        nv = _to_float(rv)
+        if nv is not None and nv > 0:
+            out[iso] = float(nv)
+    return out
+
+
+def _parse_moneydj_basic0003_nav(html: str) -> dict[str, float]:
+    """Parse historical NAV HTML tables from MoneyDJ Basic0003.xdjhtm into {YYYY-MM-DD: nav}.
+
+    Supports both AD (YYYY/MM/DD) and ROC (YYY/MM/DD) dates as well as side-by-side
+    multi-pair tables like [日期, 淨值, ..., 日期, 淨值] in the same table.
+    """
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, "lxml")
+    out: dict[str, float] = {}
+    for tbl in soup.find_all("table"):
+        rows = tbl.find_all("tr")
+        if len(rows) < 2:
+            continue
+        col_pairs: list[tuple[int, int]] = []
+        header_row_pos = -1
+        for r_i, tr in enumerate(rows[:3]):
+            cells = [re.sub(r"\s+", "", c.get_text(strip=True)) for c in tr.find_all(["th", "td"])]
+            d_cols = [c_i for c_i, txt in enumerate(cells) if "日期" in txt]
+            n_cols = [
+                c_i
+                for c_i, txt in enumerate(cells)
+                if "淨值" in txt and not any(bad in txt for bad in ("漲跌", "報酬", "折溢", "%"))
+            ]
+            if d_cols and n_cols:
+                pairs: list[tuple[int, int]] = []
+                for di in d_cols:
+                    # Pair each date column with the nearest following NAV column before the next date column
+                    cands = [ni for ni in n_cols if ni > di]
+                    if cands:
+                        pairs.append((di, cands[0]))
+                if pairs:
+                    col_pairs = pairs
+                    header_row_pos = r_i
+                    break
+        if not col_pairs:
+            continue
+        for tr in rows[header_row_pos + 1 :]:
+            cells = [c.get_text(strip=True) for c in tr.find_all(["td", "th"])]
+            for date_idx, nav_idx in col_pairs:
+                if len(cells) <= max(date_idx, nav_idx):
+                    continue
+                d_raw = cells[date_idx].strip()
+                if not re.match(r"^\d{2,4}[/\-]\d{1,2}[/\-]\d{1,2}$", d_raw):
+                    continue
+                iso = parse_date_str(d_raw)
+                if not iso:
+                    continue
+                nv = _to_float(cells[nav_idx])
+                if nv is not None and nv > 0:
+                    out[iso] = float(nv)
+    return out
+
+
+def _fetch_moneydj_nav(symbol: str, market: str) -> dict[str, float]:
+    """Fetch historical ETF NAV series from MoneyDJ (.djbcd + Basic0003.xdjhtm HTML tables)."""
+    etfid = f"{symbol}.TW" if market == "TW" else symbol
+    page_url = f"https://www.moneydj.com/ETF/X/Basic/Basic0003.xdjhtm?etfid={etfid}"
+    out: dict[str, float] = {}
+    djbcd_urls: list[str] = []
+    hdrs = {**_HTTP_HEADERS, "Referer": "https://www.moneydj.com/ETF/"}
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True, headers=hdrs) as client:
+            html = ""
+            try:
+                resp = client.get(page_url)
+                if resp.status_code == 200:
+                    html = resp.text
+                    for m in re.finditer(r'["\']([^"\']*\.djbcd[^"\']*)["\']', html, flags=re.IGNORECASE):
+                        raw_u = m.group(1).strip()
+                        if raw_u.startswith("http"):
+                            djbcd_urls.append(raw_u)
+                        elif raw_u.startswith("/"):
+                            djbcd_urls.append(f"https://www.moneydj.com{raw_u}")
+            except Exception as exc:
+                logger.debug("MoneyDJ Basic0003 fetch failed for %s: %s", etfid, exc)
+
+            # Standard MoneyDJ ETF NAV .djbcd candidate URLs
+            for cand in (
+                f"https://www.moneydj.com/etf/X/bcd/bcde.djbcd?a={etfid}",
+                f"https://www.moneydj.com/ETF/X/bcd/BCDNavList.djbcd?a={etfid}",
+            ):
+                if cand not in djbcd_urls:
+                    djbcd_urls.append(cand)
+
+            for du in djbcd_urls:
+                try:
+                    dr = client.get(du)
+                    if dr.status_code == 200:
+                        parsed = _parse_moneydj_djbcd_nav(dr.text)
+                        if parsed:
+                            out.update(parsed)
+                            break
+                except Exception as exc:
+                    logger.debug("MoneyDJ djbcd fetch failed for %s (%s): %s", etfid, du, exc)
+
+            if html:
+                tbl_nav = _parse_moneydj_basic0003_nav(html)
+                if tbl_nav:
+                    out.update(tbl_nav)
+    except Exception as exc:
+        logger.warning("MoneyDJ NAV fetch failed for %s: %s", etfid, exc)
     return out
 
 
@@ -618,7 +751,7 @@ def fetch_chip_dataset(
 
     tier = detect_finmind_tier(token) if market == "TW" else "free"
     cached = _read_ticker_cache(symbol) or {}
-    schema_old = int(cached.get("schema_v") or 0) < 1
+    schema_old = int(cached.get("schema_v") or 0) < 2
     cache_fresh = (not force) and (not schema_old) and _is_fresh(cached.get("updated_at"), CACHE_TTL_HOURS)
 
     price_map: dict[str, Any] = dict(cached.get("price_by_date") or {})
@@ -626,6 +759,7 @@ def fetch_chip_dataset(
     issued_map: dict[str, float] = dict(cached.get("issued_by_date") or {})
     margin_map: dict[str, Any] = dict(cached.get("margin_by_date") or {})
     sbl_short_map: dict[str, Any] = dict(cached.get("sbl_short_by_date") or {})
+    nav_map: dict[str, float] = dict(cached.get("nav_by_date") or {})
 
     need_price = force or not cache_fresh or not price_map or min(price_map.keys()) > (pad_start_iso if pad_start_d.year >= 2015 else start_iso)
     need_chip = (market == "TW") and (
@@ -634,8 +768,9 @@ def fetch_chip_dataset(
     need_issued = (market == "TW") and (
         force or schema_old or not cache_fresh or not issued_map or min(issued_map.keys()) > start_iso
     )
+    need_nav = force or schema_old or not cache_fresh or not nav_map
 
-    if need_price or need_chip or need_issued:
+    if need_price or need_chip or need_issued or need_nav:
         if not force and price_map and min(price_map.keys()) <= pad_start_iso:
             p_req_start = (_parse_iso_date(max(price_map.keys()), start_d) - timedelta(days=10)).isoformat()
         else:
@@ -651,7 +786,7 @@ def fetch_chip_dataset(
         else:
             i_req_start = issued_pad_iso
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=5) as ex:
             futs: dict[str, Any] = {}
             if need_price:
                 if market == "TW":
@@ -665,6 +800,8 @@ def fetch_chip_dataset(
                     futs["sbl_short"] = ex.submit(_fetch_fm_sbl_short, symbol, c_req_start, end_iso, token)
                 if need_issued:
                     futs["issued"] = ex.submit(_fetch_fm_shareholding, symbol, i_req_start, end_iso, token)
+            if need_nav:
+                futs["nav"] = ex.submit(_fetch_moneydj_nav, symbol, market)
 
             for key, fut in futs.items():
                 try:
@@ -679,6 +816,8 @@ def fetch_chip_dataset(
                         sbl_short_map = _merge_dict(sbl_short_map, data)
                     elif key == "issued":
                         issued_map = {**issued_map, **{k: float(v) for k, v in data.items()}}
+                    elif key == "nav":
+                        nav_map = {**nav_map, **{k: float(v) for k, v in data.items()}}
                 except Exception as exc:
                     logger.warning("Chip fetch task %s failed for %s: %s", key, symbol, exc)
                     if key == "price" and not price_map:
@@ -687,17 +826,22 @@ def fetch_chip_dataset(
         _write_ticker_cache(symbol, {
             "symbol": symbol,
             "market": market,
-            "schema_v": 1,
+            "schema_v": 2,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "price_by_date": price_map,
             "insti_by_date": insti_map,
             "issued_by_date": issued_map,
             "margin_by_date": margin_map,
             "sbl_short_by_date": sbl_short_map,
+            "nav_by_date": nav_map,
         })
 
     visible_dates = sorted(d for d in price_map.keys() if start_iso <= d <= end_iso)
     db_metrics = _load_db_etf_metrics(conn, etf_id)
+    merged_nav_map: dict[str, float] = {k: float(v) for k, v in nav_map.items()}
+    for dt_k, m_row in db_metrics.items():
+        if m_row.get("nav") is not None and float(m_row["nav"]) > 0:
+            merged_nav_map[dt_k] = float(m_row["nav"])
     unit_divisor = 1000.0 if market == "TW" else 1.0
     creation_map = build_creation_map(issued_map, db_metrics, unit_divisor=unit_divisor)
 
@@ -719,12 +863,14 @@ def fetch_chip_dataset(
         "token_tier": tier,
         "missing_official_dates": miss_twt72u,
         "price": "FinMind TaiwanStockPrice (含 MA240 前補 / yfinance 備援)" if market == "TW" else "yfinance 歷史日K線 (含 MA240 前補)",
+        "nav": "MoneyDJ 歷史淨值 + 本機 SQLite etf_daily_metrics",
         "insti": "FinMind InstitutionalInvestorsBuySell (外資 / 自營商)" if market == "TW" else "美股 ETF 無台股三大法人資料",
         "creation": "FinMind TaiwanStockShareholding + 本機 SQLite etf_daily_metrics" if market == "TW" else "本機 SQLite etf_daily_metrics (每日累積)",
         "margin": "FinMind MarginPurchaseShortSale" if market == "TW" else "美股 ETF 無台股融資融券資料",
         "sbl": "TWSE TWT72U (借券餘額) + FinMind TaiwanDailyShortSaleBalances (借券賣出)" if market == "TW" else "美股 ETF 無台股借券資料",
         "coverage": {
             "price_days": len(visible_dates),
+            "nav_days": sum(1 for d in visible_dates if d in merged_nav_map),
             "insti_days": sum(1 for d in visible_dates if d in insti_map),
             "creation_days": sum(1 for d in visible_dates if (creation_map.get(d) or {}).get("net") is not None),
             "margin_days": sum(1 for d in visible_dates if d in margin_map),
@@ -744,6 +890,7 @@ def fetch_chip_dataset(
         "start_date": start_iso,
         "end_date": end_iso,
         "price_by_date": price_map,
+        "nav_by_date": merged_nav_map,
         "insti_by_date": insti_map,
         "creation_by_date": creation_map,
         "margin_by_date": margin_map,
@@ -784,6 +931,7 @@ def compute_moving_averages(
 
 def build_aligned_series(dataset: dict[str, Any]) -> list[dict[str, Any]]:
     price_map = dataset.get("price_by_date") or {}
+    nav_map = dataset.get("nav_by_date") or {}
     insti_map = dataset.get("insti_by_date") or {}
     creation_map = dataset.get("creation_by_date") or {}
     margin_map = dataset.get("margin_by_date") or {}
@@ -870,12 +1018,22 @@ def build_aligned_series(dataset: dict[str, Any]) -> list[dict[str, Any]]:
             prev_sbl_sh = sbl_sh
         sbl_ratio = round((sbl_sh / sbl_bal) * 100.0, 2) if (sbl_bal is not None and sbl_bal > 0 and sbl_sh is not None) else None
 
+        raw_nav = _to_float(nav_map.get(dt))
+        nav_val = (
+            raw_nav
+            if (raw_nav is not None and raw_nav > 0 and p["close"] > 0 and 0.3 <= (raw_nav / p["close"]) <= 3.0)
+            else None
+        )
+        prem_disc = round((p["close"] - nav_val) / nav_val * 100.0, 2) if nav_val is not None else None
+
         rows.append({
             "date": dt,
             "open": p["open"],
             "high": p["high"],
             "low": p["low"],
             "close": p["close"],
+            "nav": _r(nav_val, 4),
+            "premium_discount_pct": prem_disc,
             "prev_close": round(prev_c, 2) if prev_c else None,
             "change": round(chg, 2),
             "change_pct": round(chg_pct, 2),
@@ -1401,6 +1559,7 @@ def build_chip_workbook_bytes(payload: dict[str, Any], unit: str = "est_yi", frv
     ws2 = wb.create_sheet("每日價量與籌碼明細")
     cols = [
         ("date", "日期"), ("open", "開盤"), ("high", "最高"), ("low", "最低"), ("close", "收盤"),
+        ("nav", "淨值"), ("premium_discount_pct", "折溢價%"),
         ("change", "漲跌"), ("change_pct", "漲跌幅%"), ("volume", "成交量"),
         ("ma5", "MA5"), ("ma10", "MA10"), ("ma20", "MA20"), ("ma60", "MA60"), ("ma120", "MA120"), ("ma240", "MA240"),
         ("foreign_buy", "外資買"), ("foreign_sell", "外資賣"), ("foreign_net", "外資淨"), ("foreign_cum", "外資累積"),
