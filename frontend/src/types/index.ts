@@ -216,6 +216,8 @@ export interface ChipRow {
   high: number
   low: number
   close: number
+  nav: number | null
+  premium_discount_pct: number | null
   prev_close: number | null
   change: number
   change_pct: number
@@ -318,6 +320,7 @@ export interface ChipPayload {
     token_tier: string
     missing_official_dates: number
     price: string
+    nav?: string
     insti: string
     creation: string
     margin: string
