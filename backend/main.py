@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import FRONTEND_DIST_DIR
 from backend.database import init_db
-from backend.routers import alerts, analysis, etfs, export, portfolio, settings, sync, watchlists
+from backend.routers import alerts, analysis, chip, etfs, export, portfolio, settings, sync, watchlists
 
 
 @asynccontextmanager
@@ -41,6 +41,7 @@ app.include_router(alerts.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(watchlists.router)
+app.include_router(chip.router)
 
 
 @app.get("/api/health")

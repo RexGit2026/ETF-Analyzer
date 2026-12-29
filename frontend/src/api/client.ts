@@ -2,6 +2,7 @@ import type {
   AlertEvent,
   AlertRule,
   AumAttributionResponse,
+  ChipPayload,
   EtfDiffResponse,
   EtfItem,
   PortfolioItemInput,
@@ -333,5 +334,81 @@ export const api = {
     a.download = `portfolio_${portfolioName}.xlsx`
     a.click()
     URL.revokeObjectURL(url)
+  },
+
+  getChipData: async (params: {
+    etfId?: number
+    symbol?: string
+    start?: string
+    end?: string
+    force?: boolean
+    backfillDays?: number
+    token?: string
+  }): Promise<ChipPayload> => {
+    if (IS_STATIC_MODE) {
+      const sym = (params.symbol || '').trim().toUpperCase()
+      if (sym) {
+        try {
+          const r = await fetch(`${STATIC_BASE}chip/${encodeURIComponent(sym)}.json`)
+          if (r.ok) return (await r.json()) as ChipPayload
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error('「成交量籌碼分析」需即時連線本機後端（FinMind 與證交所 TWT72U）。請開啟本機版 http://127.0.0.1:8000 使用完整 7 軌分析與補齊功能。')
+    }
+    const sp = new URLSearchParams()
+    if (params.etfId !== undefined) sp.set('etf_id', String(params.etfId))
+    if (params.symbol) sp.set('symbol', params.symbol)
+    if (params.start) sp.set('start', params.start)
+    if (params.end) sp.set('end', params.end)
+    if (params.force) sp.set('force', 'true')
+    if (params.backfillDays !== undefined) sp.set('backfill_days', String(params.backfillDays))
+    const headers: Record<string, string> = {}
+    if (params.token) headers['X-FinMind-Token'] = params.token
+    return req<ChipPayload>(`/api/chip/data?${sp.toString()}`, { headers })
+  },
+  backfillChipData: async (payload: {
+    etfId?: number
+    symbol?: string
+    start?: string
+    end?: string
+    token?: string
+  }): Promise<ChipPayload> => {
+    if (IS_STATIC_MODE) throw new Error('靜態版不支援即時補齊官方資料，請於本機版執行。')
+    const headers: Record<string, string> = {}
+    if (payload.token) headers['X-FinMind-Token'] = payload.token
+    return req<ChipPayload>('/api/chip/backfill', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        etf_id: payload.etfId,
+        symbol: payload.symbol,
+        start: payload.start || '',
+        end: payload.end || '',
+        token: payload.token || '',
+      }),
+    })
+  },
+  exportChipExcel: async (payload: Record<string, any>, token?: string): Promise<Blob> => {
+    if (IS_STATIC_MODE) throw new Error('靜態版不支援後端匯出 Excel，請於本機版執行。')
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (token) headers['X-FinMind-Token'] = token
+    const res = await fetch('/api/chip/export-excel', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...payload, token: token || '' }),
+    })
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const j = await res.json()
+        detail = j.detail || detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+    return res.blob()
   },
 }

@@ -5,11 +5,12 @@ import { StatCard } from '../components/StatCard'
 import { ChangeBadge } from '../components/ChangeBadge'
 import { AumCumulativeChart, AumWaterfallChart } from '../components/charts/AumCharts'
 import { ConcentrationTrendChart, HoldingHistoryChart, SimpleBarChart, SimplePieChart } from '../components/charts/AnalysisCharts'
+import { ChipAnalysisPanel } from '../components/ChipAnalysisPanel'
 import { useTheme } from '../contexts/ThemeContext'
 import { formatCompactCurrency, formatCompactQty, formatNumber, formatPct } from '../utils/format'
 import type { AumAttributionResponse, DiffItem, EtfDiffResponse, EtfItem } from '../types'
 
-type DetailTab = 'holdings' | 'region' | 'sector' | 'class_maturity' | 'asset_summary' | 'aum'
+type DetailTab = 'holdings' | 'region' | 'sector' | 'class_maturity' | 'asset_summary' | 'aum' | 'chip'
 
 const QUICK_DAYS = [1, 2, 3, 5, 10, 30]
 
@@ -295,6 +296,7 @@ export function EtfDetailPage({
               ['class_maturity', isBond ? '債券到期年期' : '持有類股分布'],
               ['asset_summary', '投資比例彙總表'],
               ['aum', '規模與資金流拆解'],
+              ['chip', '成交量籌碼分析'],
             ] as Array<[DetailTab, string]>).map(([k, lbl]) => (
               <button
                 key={k}
@@ -311,7 +313,7 @@ export function EtfDetailPage({
           </div>
 
           {/* Date Range Picker + Quick Days (1日 2日 3日 5日 10日 30日) */}
-          {diff && diff.available_dates.length > 0 && (
+          {activeTab !== 'chip' && diff && diff.available_dates.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 pb-2 text-xs">
               <span className="text-slate-500">日期區間：</span>
               <select
@@ -664,6 +666,10 @@ export function EtfDetailPage({
               </div>
             )}
           </div>
+        )}
+        {/* TAB 7: Volume & Chip Analysis (V11 UI) */}
+        {activeTab === 'chip' && currentEtf && (
+          <ChipAnalysisPanel etf={currentEtf} />
         )}
       </div>
 

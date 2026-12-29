@@ -209,3 +209,120 @@ export interface WatchlistGroup {
   is_preset: boolean
   items: WatchlistEntry[]
 }
+
+export interface ChipRow {
+  date: string
+  open: number
+  high: number
+  low: number
+  close: number
+  prev_close: number | null
+  change: number
+  change_pct: number
+  volume: number
+  amount_yi: number | null
+  ma5: number | null
+  ma10: number | null
+  ma20: number | null
+  ma60: number | null
+  ma120: number | null
+  ma240: number | null
+  vol_ma5: number | null
+  vol_ma20: number | null
+  foreign_buy: number | null
+  foreign_sell: number | null
+  foreign_net: number | null
+  foreign_cum: number | null
+  creation_buy: number | null
+  creation_sell: number | null
+  creation_net: number | null
+  creation_cum: number | null
+  issued_lots: number | null
+  dealer_buy: number | null
+  dealer_sell: number | null
+  dealer_net: number | null
+  dealer_cum: number | null
+  dealer_self_buy: number | null
+  dealer_self_sell: number | null
+  dealer_self_net: number | null
+  dealer_self_cum: number | null
+  dealer_hedge_buy: number | null
+  dealer_hedge_sell: number | null
+  dealer_hedge_net: number | null
+  dealer_hedge_cum: number | null
+  margin_buy: number | null
+  margin_sell: number | null
+  margin_net: number | null
+  margin_cum: number | null
+  margin_balance: number | null
+  short_buy: number | null
+  short_sell: number | null
+  short_net: number | null
+  short_balance: number | null
+  sbl_balance: number | null
+  sbl_balance_chg: number | null
+  sbl_short_balance: number | null
+  sbl_short_chg: number | null
+  sbl_ratio_pct: number | null
+  [key: string]: string | number | null
+}
+
+export interface ChipPeriodDef {
+  key: string
+  label: string
+  days: number | null
+}
+
+export interface ChipTable1Row {
+  id: string
+  label: string
+  values: Record<string, { lots: number | null; pct_vol: number | null; est_yi: number | null }>
+  streak: string
+  latest_balance_lots: number | null
+  latest_balance_yi: number | null
+  is_score?: boolean
+  is_subrow?: boolean
+}
+
+export interface ChipTable2Row {
+  id: string
+  label: string
+  fmt: 'price' | 'pct'
+  values: Record<string, number | null>
+}
+
+export interface ChipSummary {
+  periods: ChipPeriodDef[]
+  table1: ChipTable1Row[]
+  table2: ChipTable2Row[]
+  latest_close: number | null
+  latest_sbl_ratio_pct: number | null
+  score_weights_note: string
+  custom_range_label: string
+}
+
+export interface ChipPayload {
+  status: string
+  etf_id: number
+  target: string
+  name: string
+  market: Market
+  asset_class: AssetClass
+  primary_unit: 'lots' | 'shares'
+  start_date: string
+  end_date: string
+  rows: ChipRow[]
+  summary: ChipSummary
+  frvp: any
+  sources_meta: {
+    token_tier: string
+    missing_official_dates: number
+    price: string
+    insti: string
+    creation: string
+    margin: string
+    sbl: string
+    coverage: Record<string, number>
+    updated_at: string
+  }
+}

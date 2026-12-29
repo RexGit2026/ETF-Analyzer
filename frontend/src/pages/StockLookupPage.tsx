@@ -1,10 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, RefreshCw, Search, TrendingDown, TrendingUp } from 'lucide-react'
 import { api } from '../api/client'
 import { useTheme } from '../contexts/ThemeContext'
 import { downloadReverseLookupXlsxClient } from '../utils/exportExcel'
 import { formatCompactCurrency, formatCompactQty, formatPct } from '../utils/format'
 import type { WatchlistGroup } from '../types'
+
+type LookupSortCol =
+  | 'etf_symbol'
+  | 'name'
+  | 'weight_pct'
+  | 'delta_weight_pct'
+  | 'qty'
+  | 'pct_of_issued'
+  | 'delta_qty'
+  | 'as_of_date'
 
 export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) => void }) {
   const { deltaTextClass, upText, downText } = useTheme()
@@ -15,6 +25,8 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
   const [searching, setSearching] = useState(false)
   const [lookupErr, setLookupErr] = useState('')
   const [lookupRes, setLookupRes] = useState<any>(null)
+  const [lookupSortBy, setLookupSortBy] = useState<LookupSortCol>('weight_pct')
+  const [lookupSortDesc, setLookupSortDesc] = useState<boolean>(true)
 
   const [groups, setGroups] = useState<WatchlistGroup[]>([])
   const [resGroupId, setResGroupId] = useState<string>('ALL')
@@ -51,6 +63,64 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
     doSearch(q)
     lookupSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
+
+  const toggleLookupSort = (col: LookupSortCol) => {
+    if (lookupSortBy === col) {
+      setLookupSortDesc((d) => !d)
+    } else {
+      setLookupSortBy(col)
+      setLookupSortDesc(col === 'etf_symbol' || col === 'name' ? false : true)
+    }
+  }
+
+  const renderSortIcon = (col: LookupSortCol) => {
+    if (lookupSortBy !== col) return <span className="ml-1 text-slate-400/60">↕</span>
+    return <span className="ml-1 text-blue-500">{lookupSortDesc ? '↓' : '↑'}</span>
+  }
+
+  const sortedLookupMatches = useMemo(() => {
+    const raw: any[] = lookupRes?.matches || []
+    if (!raw.length) return raw
+    const isStrCol = lookupSortBy === 'etf_symbol' || lookupSortBy === 'name' || lookupSortBy === 'as_of_date'
+    const getVal = (m: any): string | number | null => {
+      switch (lookupSortBy) {
+        case 'etf_symbol':
+          return m.etf_symbol ?? null
+        case 'name':
+          return `${m.ticker || ''} ${m.name || ''}`.trim() || null
+        case 'weight_pct':
+          return m.weight_pct ?? null
+        case 'delta_weight_pct':
+          return m.delta_weight_pct ?? null
+        case 'qty':
+          return m.effective_qty ?? m.qty ?? null
+        case 'pct_of_issued':
+          return m.pct_of_issued ?? null
+        case 'delta_qty':
+          return m.delta_qty ?? null
+        case 'as_of_date':
+          return m.as_of_date ?? null
+        default:
+          return null
+      }
+    }
+    return [...raw].sort((a, b) => {
+      const av = getVal(a)
+      const bv = getVal(b)
+      const aNull = av === null || av === undefined || (typeof av === 'number' && !Number.isFinite(av))
+      const bNull = bv === null || bv === undefined || (typeof bv === 'number' && !Number.isFinite(bv))
+      if (aNull && bNull) return 0
+      if (aNull) return 1
+      if (bNull) return -1
+      let cmp = 0
+      if (isStrCol) {
+        cmp = String(av).localeCompare(String(bv), undefined, { numeric: true })
+      } else {
+        cmp = Number(av) - Number(bv)
+      }
+      return lookupSortDesc ? -cmp : cmp
+    })
+  }, [lookupRes?.matches, lookupSortBy, lookupSortDesc])
 
   useEffect(() => {
     const activeGroup = resGroupId === 'ALL' ? null : groups.find((g) => g.id === resGroupId)
@@ -213,7 +283,7 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
                 </div>
                 {lookupRes.matches.length > 0 && (
                   <button
-                    onClick={() => downloadReverseLookupXlsxClient(lookupRes)}
+                    onClick={() => downloadReverseLookupXlsxClient({ ...lookupRes, matches: sortedLookupMatches })}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
                   >
                     <Download size={12} /> 匯出 Excel
@@ -223,18 +293,34 @@ export function StockLookupPage({ onOpenDetail }: { onOpenDetail: (id: number) =
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-900 text-slate-500">
                   <tr>
-                    <th className="text-left px-3 py-2">ETF</th>
-                    <th className="text-left px-3 py-2">成分標的</th>
-                    <th className="text-right px-3 py-2">最新權重</th>
-                    <th className="text-right px-3 py-2">權重 Δ%</th>
-                    <th className="text-right px-3 py-2">持有數量</th>
-                    <th className="text-right px-3 py-2">占發行股數</th>
-                    <th className="text-right px-3 py-2">數量增減</th>
-                    <th className="text-center px-3 py-2">基準日</th>
+                    <th className="text-left px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('etf_symbol')}>
+                      ETF{renderSortIcon('etf_symbol')}
+                    </th>
+                    <th className="text-left px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('name')}>
+                      成分標的{renderSortIcon('name')}
+                    </th>
+                    <th className="text-right px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('weight_pct')}>
+                      最新權重{renderSortIcon('weight_pct')}
+                    </th>
+                    <th className="text-right px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('delta_weight_pct')}>
+                      權重 Δ%{renderSortIcon('delta_weight_pct')}
+                    </th>
+                    <th className="text-right px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('qty')}>
+                      持有數量{renderSortIcon('qty')}
+                    </th>
+                    <th className="text-right px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('pct_of_issued')}>
+                      占發行股數{renderSortIcon('pct_of_issued')}
+                    </th>
+                    <th className="text-right px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('delta_qty')}>
+                      數量增減{renderSortIcon('delta_qty')}
+                    </th>
+                    <th className="text-center px-3 py-2 cursor-pointer select-none hover:text-blue-500 whitespace-nowrap" onClick={() => toggleLookupSort('as_of_date')}>
+                      基準日{renderSortIcon('as_of_date')}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {lookupRes.matches.map((m: any, i: number) => {
+                  {sortedLookupMatches.map((m: any, i: number) => {
                     const displayQty = m.effective_qty ?? m.qty
                     return (
                       <tr key={`${m.etf_id}-${m.constituent_key}-${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-900/50">

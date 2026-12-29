@@ -8,6 +8,7 @@ __pycache__/
 # SQLite WAL temp files (keep data/etf_analyzer.db trackable for GitHub Actions history!)
 data/*.db-wal
 data/*.db-shm
+data/chip_cache/
 
 # Frontend
 frontend/node_modules/
