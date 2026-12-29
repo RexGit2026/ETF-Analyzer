@@ -565,12 +565,25 @@ function hasForeignTickerSuffix(ticker: string | null | undefined): boolean {
   return FOREIGN_TICKER_SUFFIXES.some((s) => up.endsWith(s))
 }
 
+function normalizeTwName(name: string): string {
+  return (name || '')
+    .trim()
+    .replace(/\u3000/g, '')
+    .replace(/ /g, '')
+    .replace(/臺/g, '台')
+    .replace(/[*＊]+$/, '')
+    .toUpperCase()
+}
+
 export async function computeStaticReverseLookup(q: string, targetMarket = 'AUTO') {
   const query = q.trim()
   if (!query) return { query: '', target_market: targetMarket, total: 0, summary: null, matches: [] }
   const tm = (targetMarket || 'AUTO').toUpperCase()
   const qNorm = query.replace(/臺/g, '台').toLowerCase()
+  const qNormStrict = normalizeTwName(query)
   const qUp = query.toUpperCase()
+  const comboM = query.match(/^(\d{4,6}[A-Z]?)\s*([^\d\s].*)$/)
+  const comboTicker = comboM ? comboM[1].toUpperCase() : null
   const isPureDigits = /^\d+$/.test(query)
   const isAlphaTk = /^[A-Za-z][A-Za-z0-9.\-]{0,9}$/.test(query)
   const isLongCode = qUp.length >= 8 && /^[A-Z0-9:-]+$/.test(qUp)
@@ -585,22 +598,28 @@ export async function computeStaticReverseLookup(q: string, targetMarket = 'AUTO
   // Expand TW ticker <-> name using tw_dir embedded in reverse_index.json
   const twDir = revIdx?.tw_dir || {}
   const dirMatches: Array<[string, string]> = []
+  const lookupTk = comboTicker || qUp
   if (tm !== 'US') {
     for (const [tk, nm] of Object.entries(twDir)) {
-      const nmNorm = String(nm).replace(/臺/g, '台').toUpperCase()
-      if (tk.toUpperCase() === qUp || nmNorm === qNorm.toUpperCase()) {
+      const nmNormStrict = normalizeTwName(String(nm))
+      if (tk.toUpperCase() === lookupTk || nmNormStrict === qNormStrict) {
         dirMatches.push([tk.toUpperCase(), String(nm)])
       }
     }
   }
   const exactTickers = new Set<string>()
+  const exactDirNames = new Set<string>()
   const nameTerms = new Set<string>()
   for (const [tk, nm] of dirMatches) {
     exactTickers.add(tk)
+    exactDirNames.add(normalizeTwName(nm))
     nameTerms.add(nm.replace(/臺/g, '台').toLowerCase())
   }
+  if (comboTicker) exactTickers.add(comboTicker)
   if (/^[A-Za-z0-9.\-]{1,10}$/.test(query)) exactTickers.add(qUp)
   if (!(isPureDigits && dirMatches.length > 0)) nameTerms.add(qNorm)
+  const resolvedExactTw = dirMatches.length > 0
+  const isPureTickerQuery = /^[A-Za-z0-9.\-]{1,10}$/.test(query) || Boolean(comboTicker)
 
   const effectiveTm = tm === 'AUTO'
     ? (dirMatches.length > 0 ? 'TW' : (isAlphaTk ? 'ALL' : 'AUTO'))
@@ -636,6 +655,23 @@ export async function computeStaticReverseLookup(q: string, targetMarket = 'AUTO
       }
     }
     if (!matched) continue
+
+    // Guard against substring name collisions when querying an exact TW stock (e.g. 1303 南亞 vs 2408 南亞科 / 8046 南亞電路)
+    let tkClean = tickerUp ? tickerUp.split(' ')[0] : ''
+    if (!tkClean) {
+      const mCk = ckUp.match(/^(?:TW|US):(\d{4,6}[A-Z]?)$/)
+      if (mCk) tkClean = mCk[1]
+    }
+    if (resolvedExactTw && ht === 'EQUITY') {
+      if (tkClean) {
+        if (!exactTickers.has(tkClean)) continue
+      } else {
+        if (!exactDirNames.has(normalizeTwName(String(it.nm || '')))) continue
+      }
+    } else if (isPureTickerQuery && exactTickers.size > 0 && ht === 'EQUITY') {
+      const matchedIsin = isinUp === qUp || (isLongCode && isinUp.includes(qUp))
+      if (tkClean && !exactTickers.has(tkClean) && !matchedIsin) continue
+    }
 
     const isForeignEtf = isForeignEquityEtf(it.enm, it.emk)
     if (ht === 'EQUITY') {

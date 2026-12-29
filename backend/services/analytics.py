@@ -11,6 +11,7 @@ from backend.services.market_data import (
     get_effective_fx_rate,
     get_latest_price_map,
     get_stock_issued_shares_map,
+    normalize_tw_stock_name,
 )
 
 QTY_REL_EPS = 0.0005  # 0.05% tolerance for quantity rounding noise
@@ -874,12 +875,15 @@ def compute_reverse_lookup(
     q_up = q.upper()
 
     # Expand search terms via TWSE/TPEx stock directory so ticker <-> Chinese name always match
+    combo_m = re.fullmatch(r"(\d{4,6}[A-Z]?)\s*([^\d\s].*)", q)
+    combo_ticker = combo_m.group(1).upper() if combo_m else None
     dir_rows: list[Any] = []
     if tm != "US":
         try:
+            lookup_tk = combo_ticker or q_up
             dir_rows = conn.execute(
                 "SELECT ticker, name FROM tw_stock_directory WHERE ticker = ? OR norm_name = ?",
-                (q_up, q.replace("臺", "台").upper()),
+                (lookup_tk, normalize_tw_stock_name(q)),
             ).fetchall()
         except Exception:
             pass
@@ -889,8 +893,15 @@ def compute_reverse_lookup(
         tk = str(dr["ticker"]).strip().upper()
         if tk and tk not in exact_tickers:
             exact_tickers.append(tk)
+    if combo_ticker and combo_ticker not in exact_tickers:
+        exact_tickers.append(combo_ticker)
     if re.fullmatch(r"[A-Za-z0-9.\-]{1,10}", q) and q_up not in exact_tickers:
         exact_tickers.append(q_up)
+
+    resolved_exact_tw = bool(dir_rows)
+    exact_tickers_set = set(exact_tickers)
+    exact_dir_names = {normalize_tw_stock_name(str(dr["name"])) for dr in dir_rows if dr["name"]}
+    is_pure_ticker_query = bool(re.fullmatch(r"[A-Za-z0-9.\-]{1,10}", q)) or bool(combo_ticker)
 
     name_terms: list[str] = []
 
@@ -1010,8 +1021,29 @@ def compute_reverse_lookup(
             continue
         ht = str(r["holding_type"])
         tk_raw = str(r["ticker"] or "")
+        tk_clean = tk_raw.strip().upper().split(" ")[0]
+        ck_up = str(r["constituent_key"] or "").upper()
+        if not tk_clean:
+            m_ck = re.fullmatch(r"(?:TW|US):(\d{4,6}[A-Z]?)", ck_up)
+            if m_ck:
+                tk_clean = m_ck.group(1)
         nm_norm = str(r["name"] or "").replace("臺", "台").upper()
+        nm_norm_strict = normalize_tw_stock_name(str(r["name"] or ""))
+        isin_up = str(r["isin_or_cusip"] or "").strip().upper()
         is_foreign_etf = _is_foreign_equity_etf(str(r["etf_name"]), str(r["etf_market"]))
+
+        # Guard against substring name collisions when querying an exact TW stock (e.g. 1303 南亞 vs 2408 南亞科 / 8046 南亞電路)
+        if resolved_exact_tw and ht == "EQUITY":
+            if tk_clean:
+                if tk_clean not in exact_tickers_set:
+                    continue
+            else:
+                if nm_norm_strict not in exact_dir_names:
+                    continue
+        elif is_pure_ticker_query and exact_tickers_set and ht == "EQUITY":
+            matched_isin = isin_up == q_up or (allow_isin_substr and q_up in isin_up)
+            if tk_clean and tk_clean not in exact_tickers_set and not matched_isin:
+                continue
 
         if ht == "EQUITY":
             if effective_tm == "TW":

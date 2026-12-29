@@ -581,4 +581,53 @@ def test_resonance_custom_filters_and_static_reverse_index(tmp_path: Path, monke
     assert "by_days" in lb and "1" in lb["by_days"] and "30" in lb["by_days"] and "90" in lb["by_days"]
 
 
+def test_reverse_lookup_exact_tw_no_name_substring_collision(tmp_path):
+    from backend.adapters.base import HoldingRecord, SnapshotResult
+    from backend.services.analytics import compute_reverse_lookup
+
+    db_file = tmp_path / "nan_ya.db"
+    init_db(db_file, seed=False)
+    with db_session(db_file) as conn:
+        conn.executemany(
+            "INSERT INTO tw_stock_directory (ticker, name, norm_name, market, issued_shares, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("1303", "南亞", "南亞", "TWSE", 7_930_821_589.0, "2026-12-29"),
+                ("2408", "南亞科", "南亞科", "TWSE", 3_098_633_041.0, "2026-12-29"),
+                ("8046", "南電", "南電", "TWSE", 646_166_537.0, "2026-12-29"),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO etfs (symbol, market, asset_class, name, issuer, currency, adapter_key, adapter_config_json, update_cadence, is_active, created_at) "
+            "VALUES ('0050', 'TW', 'EQUITY', '元大台灣50', '元大', 'TWD', 'auto', '{}', 'DAILY', 1, '2026-12-29')"
+        )
+        eid = conn.execute("SELECT id FROM etfs WHERE symbol='0050'").fetchone()["id"]
+        save_snapshot(
+            conn,
+            eid,
+            SnapshotResult(
+                as_of_date="2026-12-29",
+                source_name="test",
+                holdings=[
+                    HoldingRecord(constituent_key="TW:1303", holding_type="EQUITY", ticker="1303", name="南亞塑膠工業", weight_pct=1.0, shares=10000.0),
+                    HoldingRecord(constituent_key="TW:2408", holding_type="EQUITY", ticker="2408", name="南亞科技", weight_pct=0.5, shares=5000.0),
+                    HoldingRecord(constituent_key="TW:8046", holding_type="EQUITY", ticker="8046", name="南亞電路", weight_pct=0.3, shares=3000.0),
+                    HoldingRecord(constituent_key="US:688519 CH", holding_type="EQUITY", ticker="688519 CH", name="南亞新材", weight_pct=0.2, shares=2000.0),
+                    HoldingRecord(constituent_key="TW:南亞科", holding_type="EQUITY", ticker=None, name="南亞科", weight_pct=0.1, shares=1000.0),
+                ],
+            ),
+        )
+
+        for q in ("1303", "南亞", "1303南亞", "1303 南亞"):
+            res = compute_reverse_lookup(conn, q)
+            tickers = [m["ticker"] for m in res["matches"]]
+            assert tickers == ["1303"], f"Query {q!r} returned unexpected matches: {res['matches']}"
+
+        # Searching 8046 or 南亞電路 should still find 8046
+        res_8046 = compute_reverse_lookup(conn, "8046")
+        assert [m["ticker"] for m in res_8046["matches"]] == ["8046"]
+        res_pcb = compute_reverse_lookup(conn, "南亞電路")
+        assert [m["ticker"] for m in res_pcb["matches"]] == ["8046"]
+
+
+
 
