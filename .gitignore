@@ -9,6 +9,7 @@ __pycache__/
 data/*.db-wal
 data/*.db-shm
 data/chip_cache/
+data/perf_cache/
 
 # Frontend
 frontend/node_modules/

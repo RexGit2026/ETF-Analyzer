@@ -27,7 +27,7 @@ export type PageKey = 'dashboard' | 'detail' | 'overlap' | 'lookup' | 'breakdown
 const NAV_ITEMS: Array<{ key: PageKey; label: string; icon: React.ComponentType<any> }> = [
   { key: 'dashboard', label: '總覽與追蹤清單', icon: Activity },
   { key: 'detail', label: '持股變化與規模拆解', icon: BarChart3 },
-  { key: 'overlap', label: '重疊度與組合透視', icon: Layers },
+  { key: 'overlap', label: '重疊度、組合透視與績效比較', icon: Layers },
   { key: 'lookup', label: '個股反查與共振排行', icon: Search },
   { key: 'breakdown', label: '產業 / 年期與集中度', icon: PieChart },
   { key: 'settings', label: '異動警示與系統設定', icon: Settings },

@@ -5,7 +5,9 @@ import type {
   ChipPayload,
   EtfDiffResponse,
   EtfItem,
+  PerformanceTableResponse,
   PortfolioItemInput,
+  RelativePerfResponse,
   SyncStatus,
   WatchlistGroup,
 } from '../types'
@@ -410,5 +412,36 @@ export const api = {
       throw new Error(detail)
     }
     return res.blob()
+  },
+
+  getPerformanceTable: async (params?: {
+    scope?: 'default' | 'all' | 'custom'
+    symbols?: string[]
+    force?: boolean
+  }): Promise<PerformanceTableResponse> => {
+    if (IS_STATIC_MODE) {
+      throw new Error('「ETF 績效比較」需即時連線本機後端（yfinance 還原權息歷史序列）。請開啟本機版 http://127.0.0.1:8000 使用。')
+    }
+    const sp = new URLSearchParams()
+    if (params?.scope) sp.set('scope', params.scope)
+    if (params?.symbols && params.symbols.length > 0) sp.set('symbols', params.symbols.join(','))
+    if (params?.force) sp.set('force', 'true')
+    const qs = sp.toString()
+    return req<PerformanceTableResponse>(`/api/performance/table${qs ? `?${qs}` : ''}`)
+  },
+  getRelativePerformance: async (payload: {
+    benchmarks: string[]
+    symbols: string[]
+    period: '3M' | '6M' | 'YTD' | '1Y' | 'CUSTOM'
+    start_date?: string
+    end_date?: string
+  }): Promise<RelativePerfResponse> => {
+    if (IS_STATIC_MODE) {
+      throw new Error('「相對績效比較圖」需即時連線本機後端（yfinance 還原權息歷史序列）。請開啟本機版 http://127.0.0.1:8000 使用。')
+    }
+    return req<RelativePerfResponse>('/api/performance/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 }

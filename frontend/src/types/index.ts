@@ -329,3 +329,63 @@ export interface ChipPayload {
     updated_at: string
   }
 }
+
+export interface BenchmarkMeta {
+  code: string
+  name: string
+  yf: string
+}
+
+export interface PerformanceRow {
+  etf_id: number
+  symbol: string
+  name: string
+  issuer: string
+  market: Market
+  asset_class: AssetClass
+  latest_aum_native: number | null
+  has_data: boolean
+  latest_date: string | null
+  latest_close: number | null
+  first_date: string | null
+  r_1m: number | null
+  r_3m: number | null
+  r_6m: number | null
+  r_ytd: number | null
+  r_1y: number | null
+  r_2y: number | null
+  r_3y: number | null
+  r_5y: number | null
+}
+
+export interface PerformanceTableResponse {
+  scope: string
+  cached_count: number
+  total_active_count: number
+  benchmarks: BenchmarkMeta[]
+  rows: PerformanceRow[]
+  generated_at: string
+}
+
+export interface RelativePerfSeries {
+  code: string
+  name: string
+  kind: 'benchmark' | 'etf'
+  start_date: string
+  end_date: string
+  start_close: number
+  end_close: number
+  total_return_pct: number
+  max_drawdown_pct: number
+  volatility_pct: number | null
+  values: Array<number | null>
+}
+
+export interface RelativePerfResponse {
+  period: string
+  start_date: string
+  end_date: string
+  dates: string[]
+  benchmarks: BenchmarkMeta[]
+  series: RelativePerfSeries[]
+}
