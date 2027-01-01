@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
+from backend.adapters.base import canonicalize_holding_key
 from backend.services.market_data import (
     get_effective_fx_rate,
     get_latest_price_map,
@@ -122,7 +123,22 @@ def compute_etf_diff(
         if exclude_cash:
             sql += " AND holding_type NOT IN ('CASH', 'DERIVATIVE')"
         rows = conn.execute(sql, (etf_id, dt)).fetchall()
-        return {str(r["constituent_key"]): dict(r) for r in rows}
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            raw_key = str(d["constituent_key"])
+            ck = canonicalize_holding_key(raw_key, d.get("ticker"), str(d.get("holding_type") or "EQUITY"))
+            if ck in out:
+                existing = out[ck]
+                existing["weight_pct"] = float(existing.get("weight_pct") or 0.0) + float(d.get("weight_pct") or 0.0)
+                for col in ("shares", "par_value", "market_value"):
+                    if d.get(col) is not None:
+                        existing[col] = float(existing.get(col) or 0.0) + float(d[col])
+            else:
+                d["constituent_key"] = ck
+                d["_raw_key"] = raw_key
+                out[ck] = d
+        return out
 
     h_to = load_holdings(resolved_to)
     h_from = load_holdings(resolved_from) if has_comparison else {}
@@ -214,7 +230,8 @@ def compute_etf_diff(
         # Estimated flow value (native ETF currency & TWD)
         est_flow_native = None
         if has_comparison:
-            price_info = price_map.get(key)
+            raw_key = str(ref.get("_raw_key") or key)
+            price_info = price_map.get(key) or price_map.get(raw_key)
             if ref["holding_type"] == "EQUITY" and delta_q is not None and price_info:
                 px, px_ccy = price_info
                 flow_val = delta_q * px
@@ -550,17 +567,23 @@ def compute_aum_flow_leaderboard(
 def compute_constituent_history(
     conn: sqlite3.Connection, etf_id: int, constituent_key: str
 ) -> dict[str, Any]:
-    rows = conn.execute(
+    all_rows = conn.execute(
         """
-        SELECT h.as_of_date, h.name, h.ticker, h.holding_type, h.weight_pct, h.shares, h.par_value, h.market_value,
+        SELECT h.constituent_key, h.as_of_date, h.name, h.ticker, h.holding_type, h.weight_pct, h.shares, h.par_value, h.market_value,
                m.shares_outstanding
         FROM holdings h
         LEFT JOIN etf_daily_metrics m ON h.etf_id = m.etf_id AND h.as_of_date = m.as_of_date
-        WHERE h.etf_id = ? AND h.constituent_key = ?
+        WHERE h.etf_id = ?
         ORDER BY h.as_of_date ASC
         """,
-        (etf_id, constituent_key),
+        (etf_id,),
     ).fetchall()
+    target_canon = canonicalize_holding_key(constituent_key, None, "EQUITY")
+    rows = [
+        r for r in all_rows
+        if str(r["constituent_key"]) == constituent_key
+        or canonicalize_holding_key(str(r["constituent_key"]), r["ticker"], str(r["holding_type"])) == target_canon
+    ]
     points = []
     name = ""
     ticker = None
@@ -611,11 +634,13 @@ def compute_overlap_matrix(
         rows = conn.execute(sql, (eid, latest_dt)).fetchall()
         wmap: dict[str, dict[str, Any]] = {}
         for r in rows:
-            ck = str(r["constituent_key"])
+            ck = canonicalize_holding_key(str(r["constituent_key"]), r["ticker"], str(r["holding_type"]))
             if ck in wmap:
                 wmap[ck]["weight_pct"] += float(r["weight_pct"])
             else:
-                wmap[ck] = dict(r)
+                d = dict(r)
+                d["constituent_key"] = ck
+                wmap[ck] = d
         holdings_by_etf[eid] = wmap
         etfs_info.append(
             {
@@ -788,7 +813,7 @@ def compute_portfolio_lookthrough(
             contrib = pf_weight * hw  # percentage points of portfolio (sums to ~100)
             if contrib <= 0:
                 continue
-            ck = str(h["constituent_key"])
+            ck = canonicalize_holding_key(str(h["constituent_key"]), h["ticker"], str(h["holding_type"]))
             h_ccy = str(h["currency"] or r["etf_currency"]).upper()
             h_type = str(h["holding_type"])
             h_sector = str(h["sector"] or ("固定收益/債券" if h_type == "BOND" else ("現金/約當現金" if h_type == "CASH" else "未分類")))

@@ -229,3 +229,137 @@ def test_moneydj_nav_parsers_and_split_guard():
     assert rows[0]["nav"] is None
     assert rows[0]["premium_discount_pct"] is None
     assert rows[-1]["nav"] == 117.5
+
+
+def test_ensure_twt72u_dates_error_not_cached(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    from backend.services import chip_analysis
+
+    monkeypatch.setattr(chip_analysis, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(chip_analysis.time, "sleep", lambda *_: None)
+
+    target = (date.today() - timedelta(days=2)).isoformat()
+    calls: list[str] = []
+
+    def fake_fetch(iso_date: str):
+        calls.append(iso_date)
+        return None, "error"
+
+    monkeypatch.setattr(chip_analysis, "_fetch_one_twt72u", fake_fetch)
+
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5)
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5)
+    assert calls == [target, target]
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target not in cache["empty_dates"]
+    assert target not in cache["empty_checked_at"]
+
+
+def test_ensure_twt72u_dates_recent_empty_cooldown_and_retry(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    from backend.services import chip_analysis
+
+    monkeypatch.setattr(chip_analysis, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(chip_analysis.time, "sleep", lambda *_: None)
+
+    target = (date.today() - timedelta(days=2)).isoformat()
+    calls: list[str] = []
+    mode = {"status": "empty"}
+
+    def fake_fetch(iso_date: str):
+        calls.append(iso_date)
+        if mode["status"] == "empty":
+            return None, "empty"
+        return {"stocks": {"0050": 1234.5}}, "ok"
+
+    monkeypatch.setattr(chip_analysis, "_fetch_one_twt72u", fake_fetch)
+
+    # First call: recent empty goes to empty_checked_at, not empty_dates
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=False)
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target not in cache["empty_dates"]
+    assert target in cache["empty_checked_at"]
+    assert calls == [target]
+
+    # Within 30 min cooldown, retry_empty=False skips it
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=False)
+    assert calls == [target]
+
+    # retry_empty=True retries immediately and clears checked_at once ok
+    mode["status"] = "ok"
+    dates_map, remaining = chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=True)
+    assert calls == [target, target]
+    assert remaining == 0
+    assert dates_map[target]["stocks"]["0050"] == 1234.5
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target not in cache["empty_dates"]
+    assert target not in cache["empty_checked_at"]
+
+
+def test_ensure_twt72u_dates_legacy_recent_empty_auto_retried(tmp_path, monkeypatch):
+    import json
+    from datetime import date, timedelta
+    from backend.services import chip_analysis
+
+    monkeypatch.setattr(chip_analysis, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(chip_analysis.time, "sleep", lambda *_: None)
+
+    target = (date.today() - timedelta(days=3)).isoformat()
+    cache_path = tmp_path / "daily_twt72u.json"
+    cache_path.write_text(
+        json.dumps({"dates": {}, "empty_dates": [target]}),
+        encoding="utf-8",
+    )
+
+    calls: list[str] = []
+
+    def fake_fetch(iso_date: str):
+        calls.append(iso_date)
+        return {"stocks": {"0050": 5678.0}}, "ok"
+
+    monkeypatch.setattr(chip_analysis, "_fetch_one_twt72u", fake_fetch)
+
+    dates_map, _ = chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=False)
+    assert calls == [target]
+    assert dates_map[target]["stocks"]["0050"] == 5678.0
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target not in cache["empty_dates"]
+    assert target not in cache["empty_checked_at"]
+
+
+def test_ensure_twt72u_dates_old_empty_cached_and_manual_retry(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    from backend.services import chip_analysis
+
+    monkeypatch.setattr(chip_analysis, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(chip_analysis.time, "sleep", lambda *_: None)
+
+    target = (date.today() - timedelta(days=30)).isoformat()
+    calls: list[str] = []
+    mode = {"status": "empty"}
+
+    def fake_fetch(iso_date: str):
+        calls.append(iso_date)
+        if mode["status"] == "empty":
+            return None, "empty"
+        return {"stocks": {"0050": 999.0}}, "ok"
+
+    monkeypatch.setattr(chip_analysis, "_fetch_one_twt72u", fake_fetch)
+
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=False)
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target in cache["empty_dates"]
+    assert target not in cache["empty_checked_at"]
+    assert calls == [target]
+
+    # Old empty is skipped when retry_empty=False
+    chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=False)
+    assert calls == [target]
+
+    # Old empty is retried when retry_empty=True
+    mode["status"] = "ok"
+    dates_map, _ = chip_analysis.ensure_twt72u_dates([target], max_fetch=5, retry_empty=True)
+    assert calls == [target, target]
+    assert dates_map[target]["stocks"]["0050"] == 999.0
+    cache = chip_analysis._read_shared_cache("daily_twt72u")
+    assert target not in cache["empty_dates"]

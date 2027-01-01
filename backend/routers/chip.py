@@ -95,6 +95,7 @@ def backfill_chip_data(
                 token=token,
                 backfill_days=300,
                 force=False,
+                retry_empty_sbl=True,
             )
             return build_chip_payload(ds)
         except ValueError as exc:

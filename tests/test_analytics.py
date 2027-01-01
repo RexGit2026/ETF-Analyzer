@@ -167,3 +167,45 @@ def test_overlap_portfolio_reverse_resonance_and_bond_breakdown(tmp_db):
         assert brk["weighted_avg_coupon_pct"] == pytest.approx(4.25)
         b20 = next(x for x in brk["maturity_buckets"] if x["bucket"] == "20Y+")
         assert b20["weight_pct"] == pytest.approx(100.0)
+
+
+def test_overlap_and_lookthrough_canonicalize_legacy_exchange_keys(tmp_db):
+    with db_session(tmp_db) as conn:
+        id_a = _id(conn, "0050")
+        id_b = _id(conn, "006208")
+        id_c = _id(conn, "QQQ")
+
+        # Legacy ezmoney style keys: TW:PLTR US, TW:581A JP
+        save_snapshot(conn, id_a, SnapshotResult("2026-12-31", "ezmoney_official", [
+            HoldingRecord("TW:PLTR US", "EQUITY", "PALANTIR", 40.0, ticker="PLTR US"),
+            HoldingRecord("TW:581A JP", "EQUITY", "GO INC", 30.0, ticker="581A JP"),
+            HoldingRecord("TW:2330", "EQUITY", "台積電", 30.0, ticker="2330"),
+        ]))
+        # Canonical yuanta style keys: US:PLTR, TW:581A (with ticker 581A JP)
+        save_snapshot(conn, id_b, SnapshotResult("2026-12-30", "yuanta_nuxt_daily", [
+            HoldingRecord("US:PLTR", "EQUITY", "PALANTIR", 35.0, ticker="PLTR US"),
+            HoldingRecord("TW:581A", "EQUITY", "GO INC", 20.0, ticker="581A JP"),
+            HoldingRecord("TW:2330", "EQUITY", "台積電", 45.0, ticker="2330"),
+        ]))
+        # Legacy wantgoo style dash key: US:PLTR-US
+        save_snapshot(conn, id_c, SnapshotResult("2026-12-30", "wantgoo_daily", [
+            HoldingRecord("US:PLTR-US", "EQUITY", "PALANTIR", 100.0, ticker="PLTR.US", currency="USD"),
+        ]))
+
+        ov = compute_overlap_matrix(conn, [id_a, id_b, id_c])
+        # A x B: PLTR min(40,35)=35 + 581A JP min(30,20)=20 + 2330 min(30,45)=30 = 85%
+        assert ov["matrix"][0][1] == pytest.approx(85.0)
+        assert ov["count_matrix"][0][1] == 3
+        # A x C: PLTR min(40,100)=40%
+        assert ov["matrix"][0][2] == pytest.approx(40.0)
+        # B x C: PLTR min(35,100)=35%
+        assert ov["matrix"][1][2] == pytest.approx(35.0)
+
+        pf = compute_portfolio_lookthrough(conn, [
+            {"etf_id": id_a, "input_mode": "WEIGHT", "weight_pct": 50.0, "currency": "TWD"},
+            {"etf_id": id_b, "input_mode": "WEIGHT", "weight_pct": 50.0, "currency": "TWD"},
+        ], display_currency="TWD")
+        by_k = {h["constituent_key"]: h["effective_weight_pct"] for h in pf["holdings"]}
+        assert by_k["US:PLTR"] == pytest.approx(37.5)
+        assert by_k["JP:581A"] == pytest.approx(25.0)
+        assert by_k["TW:2330"] == pytest.approx(37.5)

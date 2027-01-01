@@ -116,6 +116,76 @@ export async function getStaticBundle(etfId: number): Promise<StaticEtfBundle> {
   return data
 }
 
+const EX_SUFFIX_MARKET: Record<string, string> = {
+  US: 'US', UN: 'US', UQ: 'US', UW: 'US', UP: 'US',
+  TT: 'TW', TW: 'TW', TWO: 'TW',
+  JP: 'JP', JT: 'JP',
+  HK: 'HK',
+  KS: 'KR', KP: 'KR', KR: 'KR',
+  CH: 'CN',
+  LN: 'UK', GY: 'DE', GR: 'DE', FP: 'FR',
+  IN: 'IN', IS: 'IN', VN: 'VN', IM: 'IT', NA: 'NL',
+  AU: 'AU', SQ: 'ES', SM: 'ES', NO: 'NO',
+  SE: 'CH', SW: 'CH', DC: 'DK', FH: 'FI',
+  BB: 'BE', SP: 'SG', SG: 'SG', PW: 'PL',
+}
+
+const EX_SUFFIX_RE = /^([A-Z0-9./\-]+?)(\s+|\.)(US|UN|UQ|UW|UP|TT|TW|TWO|JP|JT|HK|KS|KP|KR|CH|CN|LN|GY|GR|FP|IN|IS|VN|IM|NA|AU|SQ|SM|NO|SE|SW|SS|SZ|DC|FH|BB|SP|SG|PW)$/
+const DASH_SUFFIX_RE = /^([A-Z0-9\-]+)-(US|JP|HK|CH|KS|IN|TW|TWO)$/
+
+function parseExchangeTicker(rawTicker?: string | null): [string | null, string | null] {
+  if (!rawTicker) return [null, null]
+  let t = String(rawTicker).trim().toUpperCase()
+  if (!t || t === '-' || t === '--' || t === 'N/A' || t === 'NONE' || t === 'NAN') return [null, null]
+  t = t.replace(/\s+EQUITY$/, '').trim()
+  const m = t.match(EX_SUFFIX_RE)
+  if (m) {
+    const [, rawBase, sep, suf] = m
+    let base = rawBase.replace(/[./]/g, '-').trim()
+    let mkt: string | null = null
+    if (suf === 'CN') mkt = /^\d{6}$/.test(base) ? 'CN' : 'CA'
+    else if (suf === 'SS') mkt = sep === '.' && /^\d{6}$/.test(base) ? 'CN' : 'SE'
+    else if (suf === 'SZ') mkt = sep === '.' && /^\d{6}$/.test(base) ? 'CN' : null
+    else mkt = EX_SUFFIX_MARKET[suf] || null
+    if (mkt === 'HK' && /^\d{1,5}$/.test(base)) base = base.padStart(4, '0')
+    return [mkt, base]
+  }
+  const base = t.replace(/[./]/g, '-').trim()
+  return [null, base || null]
+}
+
+export function canonicalizeHoldingKey(constituentKey: string, ticker?: string | null, holdingType = 'EQUITY'): string {
+  const ck = String(constituentKey || '').trim()
+  const ht = String(holdingType || 'EQUITY').toUpperCase()
+  if (ht === 'CASH' || ht === 'DERIVATIVE' || ht === 'BOND' || ck.startsWith('CASH:') || ck.startsWith('DERIV:') || ck.startsWith('BOND:') || ck.startsWith('ISIN:')) {
+    return ck
+  }
+  const [tkMkt, tkBase] = parseExchangeTicker(ticker)
+  if (tkMkt && tkBase) return `${tkMkt}:${tkBase}`
+
+  const colonIdx = ck.indexOf(':')
+  if (colonIdx > 0) {
+    const prefix = ck.slice(0, colonIdx)
+    const rest = ck.slice(colonIdx + 1)
+    if (/^[A-Za-z]{2}$/.test(prefix)) {
+      const [ckMkt, ckBase] = parseExchangeTicker(rest)
+      if (ckMkt && ckBase) return `${ckMkt}:${ckBase}`
+      const md = rest.trim().toUpperCase().match(DASH_SUFFIX_RE)
+      if (md) {
+        let dbase = md[1]
+        const dmkt = EX_SUFFIX_MARKET[md[2]] || md[2]
+        if (dmkt === 'HK' && /^\d{1,5}$/.test(dbase)) dbase = dbase.padStart(4, '0')
+        return `${dmkt}:${dbase}`
+      }
+    }
+  }
+  if (tkBase && !tkBase.includes(' ') && !tkBase.includes('_')) {
+    if (/^\d{4,6}[A-Z]?$/.test(tkBase)) return `TW:${tkBase}`
+    if (/^[A-Z][A-Z0-9\-]{0,9}$/.test(tkBase)) return `US:${tkBase}`
+  }
+  return ck
+}
+
 function holdingQty(h: any): number | null {
   if (!h) return null
   if (h.holding_type === 'BOND' && h.par_value !== null && h.par_value !== undefined) return Number(h.par_value)
@@ -171,7 +241,17 @@ export async function computeStaticDiff(
     const m = new Map<string, any>()
     for (const h of bundle.holdings_by_date[dt] || []) {
       if (excludeCash && (h.holding_type === 'CASH' || h.holding_type === 'DERIVATIVE')) continue
-      m.set(h.constituent_key, h)
+      const rawKey = String(h.constituent_key)
+      const ck = canonicalizeHoldingKey(rawKey, h.ticker, h.holding_type)
+      const prev = m.get(ck)
+      if (prev) {
+        prev.weight_pct = Number(prev.weight_pct || 0) + Number(h.weight_pct || 0)
+        if (h.shares !== null && h.shares !== undefined) prev.shares = Number(prev.shares || 0) + Number(h.shares)
+        if (h.par_value !== null && h.par_value !== undefined) prev.par_value = Number(prev.par_value || 0) + Number(h.par_value)
+        if (h.market_value !== null && h.market_value !== undefined) prev.market_value = Number(prev.market_value || 0) + Number(h.market_value)
+      } else {
+        m.set(ck, { ...h, constituent_key: ck, _raw_key: rawKey })
+      }
     }
     return m
   }
@@ -220,7 +300,8 @@ export async function computeStaticDiff(
     }
 
     let estFlow: number | null = null
-    const pxInfo = bundle.prices[key]
+    const rawKey = String(ref._raw_key || key)
+    const pxInfo = bundle.prices[key] || bundle.prices[rawKey]
     if (hasComp && ref.holding_type === 'EQUITY' && pxInfo && dq !== null) {
       const [px, pxCcy] = pxInfo
       estFlow = pxCcy === bundle.etf.currency ? dq * px : (pxCcy === 'USD' ? dq * px * fxRate : (dq * px) / fxRate)
@@ -462,7 +543,8 @@ export async function computeStaticOverlap(etfIds: number[], excludeCash = true)
     const m = new Map<string, any>()
     for (const h of b.holdings_by_date[dt] || []) {
       if (excludeCash && (h.holding_type === 'CASH' || h.holding_type === 'DERIVATIVE')) continue
-      m.set(h.constituent_key, { ...h, weight_pct: (m.get(h.constituent_key)?.weight_pct || 0) + Number(h.weight_pct || 0) })
+      const ck = canonicalizeHoldingKey(h.constituent_key, h.ticker, h.holding_type)
+      m.set(ck, { ...h, constituent_key: ck, weight_pct: (m.get(ck)?.weight_pct || 0) + Number(h.weight_pct || 0) })
     }
     return m
   })
@@ -519,7 +601,7 @@ export async function computeStaticPortfolioLookthrough(items: PortfolioItemInpu
     for (const h of filt) {
       const contrib = pw * Math.max(0, Number(h.weight_pct || 0)) * nf
       if (contrib <= 0) continue
-      const ck = h.constituent_key, ht = h.holding_type || 'OTHER', hc = h.currency || r.bundle.etf.currency
+      const ck = canonicalizeHoldingKey(h.constituent_key, h.ticker, h.holding_type), ht = h.holding_type || 'OTHER', hc = h.currency || r.bundle.etf.currency
       const sec = h.sector || (ht === 'BOND' ? '固定收益/債券' : ht === 'CASH' ? '現金/約當現金' : '未分類')
       assetSplit.set(ht, (assetSplit.get(ht) || 0) + contrib)
       ccySplit.set(hc, (ccySplit.get(hc) || 0) + contrib)

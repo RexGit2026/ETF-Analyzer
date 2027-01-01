@@ -1,6 +1,16 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Check, FolderCog, Save, Search, Trash2, X } from 'lucide-react'
 import type { EtfItem, WatchlistGroup } from '../types'
+
+const ETF_SELECTOR_STATE_KEY = 'etf_overlap_selector_ui_state_v1'
+function readSavedSelectorState(): Record<string, any> {
+  try {
+    const raw = sessionStorage.getItem(ETF_SELECTOR_STATE_KEY)
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
 
 const QUICK_PRESETS: { label: string; symbols: string[] }[] = [
   { label: '高股息熱區', symbols: ['0056', '00878', '00919', '00940', '00713'] },
@@ -28,11 +38,31 @@ export function EtfSelectorPanel({
   onOpenGroupManager,
   onSaveSelectedAsGroup,
 }: EtfSelectorPanelProps) {
-  const [search, setSearch] = useState('')
-  const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>('ALL')
-  const [classFilter, setClassFilter] = useState<'ALL' | 'EQUITY' | 'BOND'>('ALL')
-  const [hideFutures, setHideFutures] = useState(true)
-  const [groupFilterId, setGroupFilterId] = useState<string>('ALL')
+  const initialUi = useMemo(() => readSavedSelectorState(), [])
+  const [search, setSearch] = useState<string>(typeof initialUi.search === 'string' ? initialUi.search : '')
+  const [marketFilter, setMarketFilter] = useState<'ALL' | 'TW' | 'US'>(
+    initialUi.marketFilter === 'TW' || initialUi.marketFilter === 'US' ? initialUi.marketFilter : 'ALL',
+  )
+  const [classFilter, setClassFilter] = useState<'ALL' | 'EQUITY' | 'BOND'>(
+    initialUi.classFilter === 'EQUITY' || initialUi.classFilter === 'BOND' ? initialUi.classFilter : 'ALL',
+  )
+  const [hideFutures, setHideFutures] = useState<boolean>(
+    typeof initialUi.hideFutures === 'boolean' ? initialUi.hideFutures : true,
+  )
+  const [groupFilterId, setGroupFilterId] = useState<string>(
+    typeof initialUi.groupFilterId === 'string' && initialUi.groupFilterId ? initialUi.groupFilterId : 'ALL',
+  )
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        ETF_SELECTOR_STATE_KEY,
+        JSON.stringify({ search, marketFilter, classFilter, hideFutures, groupFilterId }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [search, marketFilter, classFilter, hideFutures, groupFilterId])
 
   const eligibleEtfs = useMemo(() => etfs.filter((e) => e.snapshot_count > 0), [etfs])
   const etfById = useMemo(() => {

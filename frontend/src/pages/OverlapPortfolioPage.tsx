@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Download, FolderCog, FolderInput, Plus, Save, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
 import { EtfPerformancePanel } from '../components/EtfPerformancePanel'
@@ -9,25 +9,72 @@ import { OverlapHeatmapChart, SimpleBarChart, SimplePieChart } from '../componen
 import { formatCompactCurrency } from '../utils/format'
 import type { EtfItem, PortfolioItemInput, WatchlistGroup } from '../types'
 
+const OVERLAP_PAGE_STATE_KEY = 'etf_overlap_page_ui_state_v1'
+function readSavedOverlapState(): Record<string, any> {
+  try {
+    const raw = localStorage.getItem(OVERLAP_PAGE_STATE_KEY)
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
+
 export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate: number }) {
-  const [tab, setTab] = useState<'overlap' | 'portfolio' | 'performance'>('overlap')
+  const initialUi = useMemo(() => readSavedOverlapState(), [])
+  const [tab, setTab] = useState<'overlap' | 'portfolio' | 'performance'>(
+    initialUi.tab === 'portfolio' || initialUi.tab === 'performance' ? initialUi.tab : 'overlap',
+  )
   const [groups, setGroups] = useState<WatchlistGroup[]>([])
   const [managerOpen, setManagerOpen] = useState(false)
 
-  // Overlap state
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  // Overlap state (persisted across page navigation)
+  const [selectedIds, setSelectedIds] = useState<number[]>(
+    Array.isArray(initialUi.selectedIds)
+      ? initialUi.selectedIds.filter((x: any): x is number => typeof x === 'number')
+      : [],
+  )
+  const [hasUserSelection, setHasUserSelection] = useState<boolean>(Boolean(initialUi.hasUserSelection))
+  const [activePairKey, setActivePairKey] = useState<string>(
+    typeof initialUi.activePairKey === 'string' ? initialUi.activePairKey : '',
+  )
   const [overlapRes, setOverlapRes] = useState<any>(null)
   const [activePair, setActivePair] = useState<any>(null)
 
   // Multi-portfolio state
   const [portfolioNames, setPortfolioNames] = useState<Array<{ portfolio_name: string; item_count: number }>>([])
-  const [activePfName, setActivePfName] = useState<string>('default')
+  const [activePfName, setActivePfName] = useState<string>(
+    typeof initialUi.activePfName === 'string' && initialUi.activePfName ? initialUi.activePfName : 'default',
+  )
   const [items, setItems] = useState<PortfolioItemInput[]>([])
-  const [displayCcy, setDisplayCcy] = useState<'TWD' | 'USD'>('TWD')
-  const [excludeCash, setExcludeCash] = useState(false)
+  const [displayCcy, setDisplayCcy] = useState<'TWD' | 'USD'>(initialUi.displayCcy === 'USD' ? 'USD' : 'TWD')
+  const [excludeCash, setExcludeCash] = useState<boolean>(Boolean(initialUi.excludeCash))
   const [lookthrough, setLookthrough] = useState<any>(null)
   const [pfMsg, setPfMsg] = useState('')
   const [importGroupId, setImportGroupId] = useState('')
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        OVERLAP_PAGE_STATE_KEY,
+        JSON.stringify({
+          tab,
+          selectedIds,
+          hasUserSelection,
+          activePairKey,
+          displayCcy,
+          excludeCash,
+          activePfName,
+        }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [tab, selectedIds, hasUserSelection, activePairKey, displayCcy, excludeCash, activePfName])
+
+  const handleSelectedIdsChange = (ids: number[]) => {
+    setHasUserSelection(true)
+    setSelectedIds(ids)
+  }
 
   const showPfMsg = (msg: string) => {
     setPfMsg(msg)
@@ -67,8 +114,15 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
 
   useEffect(() => {
     api.getWatchlists().then((r) => setGroups(r.groups || [])).catch(() => {})
+    if (etfs.length === 0) return
+    const validIdSet = new Set(etfs.filter((e) => e.snapshot_count > 0).map((e) => e.id))
     const withData = etfs.filter((e) => e.snapshot_count > 0)
-    if (selectedIds.length === 0 && withData.length >= 2) {
+    if (hasUserSelection) {
+      const pruned = selectedIds.filter((id) => validIdSet.has(id))
+      if (pruned.length !== selectedIds.length) {
+        setSelectedIds(pruned)
+      }
+    } else if (selectedIds.length === 0 && withData.length >= 2) {
       const preferred = ['0056', '00878', '00919', '00940', '00713']
         .map((s) => withData.find((e) => e.symbol === s)?.id)
         .filter((x): x is number => typeof x === 'number')
@@ -90,7 +144,13 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
     }
     const res = await api.getOverlap(selectedIds, true)
     setOverlapRes(res)
-    setActivePair(res.pairs?.[0] || null)
+    const pairs: any[] = res.pairs || []
+    let matched: any = null
+    if (activePairKey && activePairKey.includes('::')) {
+      const [pa, pb] = activePairKey.split('::')
+      matched = pairs.find((p) => (p.etf_a === pa && p.etf_b === pb) || (p.etf_a === pb && p.etf_b === pa)) || null
+    }
+    setActivePair(matched || pairs[0] || null)
   }
 
   useEffect(() => {
@@ -244,7 +304,7 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
             etfs={etfs}
             groups={groups}
             selectedIds={selectedIds}
-            onChangeSelected={setSelectedIds}
+            onChangeSelected={handleSelectedIdsChange}
             onSendToPortfolio={handleSendToPortfolio}
             onOpenGroupManager={() => setManagerOpen(true)}
             onSaveSelectedAsGroup={handleSaveSelectedAsGroup}
@@ -262,7 +322,10 @@ export function OverlapPortfolioPage({ etfs, fxRate }: { etfs: EtfItem[]; fxRate
                     const a = overlapRes.etfs[i].symbol
                     const b = overlapRes.etfs[j].symbol
                     const found = overlapRes.pairs.find((p: any) => (p.etf_a === a && p.etf_b === b) || (p.etf_a === b && p.etf_b === a))
-                    if (found) setActivePair(found)
+                    if (found) {
+                      setActivePair(found)
+                      setActivePairKey(`${found.etf_a}::${found.etf_b}`)
+                    }
                   }}
                 />
               </div>

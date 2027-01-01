@@ -254,7 +254,7 @@ class YuantaEtfAdapter(BaseHoldingAdapter):
                 continue
             holdings.append(
                 HoldingRecord(
-                    constituent_key=f"TW:{code}" if code else f"TW:{name}",
+                    constituent_key=normalize_constituent_key("TW", "EQUITY", code or None, None, name),
                     holding_type="EQUITY",
                     name=name,
                     weight_pct=round(weight, 4),

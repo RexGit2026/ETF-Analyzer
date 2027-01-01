@@ -247,21 +247,93 @@ def infer_holding_type(
     return "BOND" if etf_asset_class == "BOND" else "EQUITY"
 
 
+_EXCHANGE_SUFFIX_MARKET: dict[str, str] = {
+    "US": "US",
+    "UN": "US",
+    "UQ": "US",
+    "UW": "US",
+    "UP": "US",
+    "TT": "TW",
+    "TW": "TW",
+    "TWO": "TW",
+    "JP": "JP",
+    "JT": "JP",
+    "HK": "HK",
+    "KS": "KR",
+    "KP": "KR",
+    "KR": "KR",
+    "CH": "CN",
+    "LN": "UK",
+    "GY": "DE",
+    "GR": "DE",
+    "FP": "FR",
+    "IN": "IN",
+    "IS": "IN",
+    "VN": "VN",
+    "IM": "IT",
+    "NA": "NL",
+    "AU": "AU",
+    "SQ": "ES",
+    "SM": "ES",
+    "NO": "NO",
+    "SE": "CH",
+    "SW": "CH",
+    "DC": "DK",
+    "FH": "FI",
+    "BB": "BE",
+    "SP": "SG",
+    "SG": "SG",
+    "PW": "PL",
+}
+
+_EXCHANGE_SUFFIX_RE = re.compile(
+    r"^([A-Z0-9./\-]+?)(\s+|\.)(US|UN|UQ|UW|UP|TT|TW|TWO|JP|JT|HK|KS|KP|KR|CH|CN|LN|GY|GR|FP|IN|IS|VN|IM|NA|AU|SQ|SM|NO|SE|SW|SS|SZ|DC|FH|BB|SP|SG|PW)$"
+)
+
+_DASH_SUFFIX_RE = re.compile(r"^([A-Z0-9\-]+)-(US|JP|HK|CH|KS|IN|TW|TWO)$")
+
+
+def parse_exchange_ticker(raw_ticker: str | None) -> tuple[str | None, str | None]:
+    """Parse ticker with optional Bloomberg/Yahoo exchange suffix into (market_prefix, normalized_base)."""
+    if not raw_ticker:
+        return None, None
+    t = str(raw_ticker).strip().upper()
+    if not t or t in {"-", "--", "N/A", "NONE", "NAN"}:
+        return None, None
+    t = re.sub(r"\s+EQUITY$", "", t).strip()
+    m = _EXCHANGE_SUFFIX_RE.match(t)
+    if m:
+        raw_base, sep, suf = m.group(1), m.group(2), m.group(3)
+        base = raw_base.replace(".", "-").replace("/", "-").strip()
+        if suf == "CN":
+            mkt = "CN" if re.match(r"^\d{6}$", base) else "CA"
+        elif suf == "SS":
+            mkt = "CN" if (sep == "." and re.match(r"^\d{6}$", base)) else "SE"
+        elif suf == "SZ":
+            mkt = "CN" if (sep == "." and re.match(r"^\d{6}$", base)) else None
+        else:
+            mkt = _EXCHANGE_SUFFIX_MARKET.get(suf)
+        if mkt == "HK" and re.match(r"^\d{1,5}$", base):
+            base = base.zfill(4)
+        return mkt, base
+    base = t.replace(".", "-").replace("/", "-").strip()
+    return None, base or None
+
+
 def normalize_ticker(raw_ticker: str | None, market: str) -> str | None:
     if not raw_ticker:
         return None
     t = str(raw_ticker).strip().upper()
     if not t or t in {"-", "--", "N/A", "NONE", "NAN"}:
         return None
-    # Strip trailing Bloomberg / Yahoo suffixes
-    t = re.sub(r"\s+(TT|TW|TWO|US|UN|UQ|UW|UP|LN|JP|HK|KS|EQUITY)$", "", t)
-    t = re.sub(r"\.(TW|TWO)$", "", t)
-    t = t.replace(".", "-").replace("/", "-").strip()
+    _, base = parse_exchange_ticker(t)
+    if not base:
+        return None
     if market == "TW":
-        m_tw = re.match(r"^(\d{4,6}[A-Z]?)$", t)
+        m_tw = re.match(r"^(\d{4,6}[A-Z]?)$", base)
         if m_tw:
             return m_tw.group(1)
-    return t
+    return base
 
 
 def normalize_constituent_key(
@@ -295,16 +367,54 @@ def normalize_constituent_key(
         return "BOND:" + "_".join(p for p in parts if p)
 
     # EQUITY / OTHER
-    norm_t = normalize_ticker(ticker, market)
-    if norm_t:
-        if market == "TW" and re.match(r"^\d{4,6}[A-Z]?$", norm_t):
-            return f"TW:{norm_t}"
-        if re.match(r"^\d{4,6}[A-Z]?$", norm_t):
-            return f"TW:{norm_t}"
-        return f"US:{norm_t}"
+    ex_mkt, base = parse_exchange_ticker(ticker)
+    if base:
+        if ex_mkt:
+            return f"{ex_mkt}:{base}"
+        if re.match(r"^\d{4,6}[A-Z]?$", base):
+            return f"TW:{base}"
+        return f"US:{base}"
     if clean_code and len(clean_code) >= 8:
         return f"ISIN:{clean_code}"
     return f"{market}:{clean_name[:32]}"
+
+
+def canonicalize_holding_key(
+    constituent_key: str,
+    ticker: str | None,
+    holding_type: str = "EQUITY",
+) -> str:
+    """Canonicalize legacy/mismatched equity constituent_key values across adapters."""
+    ck = str(constituent_key or "").strip()
+    ht = str(holding_type or "EQUITY").upper()
+    if ht in ("CASH", "DERIVATIVE", "BOND") or ck.startswith(("CASH:", "DERIV:", "BOND:", "ISIN:")):
+        return ck
+
+    tk_mkt, tk_base = parse_exchange_ticker(ticker)
+    if tk_mkt and tk_base:
+        return f"{tk_mkt}:{tk_base}"
+
+    if ":" in ck:
+        prefix, rest = ck.split(":", 1)
+        if len(prefix) == 2 and prefix.isalpha():
+            ck_mkt, ck_base = parse_exchange_ticker(rest)
+            if ck_mkt and ck_base:
+                return f"{ck_mkt}:{ck_base}"
+            m_dash = _DASH_SUFFIX_RE.match(rest.strip().upper())
+            if m_dash:
+                dbase, dsuf = m_dash.group(1), m_dash.group(2)
+                dmkt = _EXCHANGE_SUFFIX_MARKET.get(dsuf, dsuf)
+                if dmkt == "HK" and re.match(r"^\d{1,5}$", dbase):
+                    dbase = dbase.zfill(4)
+                return f"{dmkt}:{dbase}"
+
+    if tk_base and " " not in tk_base and "_" not in tk_base:
+        if re.match(r"^\d{4,6}[A-Z]?$", tk_base):
+            return f"TW:{tk_base}"
+        if re.match(r"^[A-Z][A-Z0-9\-]{0,9}$", tk_base):
+            return f"US:{tk_base}"
+
+    return ck
 
 
 class BaseHoldingAdapter(ABC):

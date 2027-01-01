@@ -36,6 +36,8 @@ MA_PAD_CALENDAR_DAYS = 400
 DEFAULT_RANGE_DAYS = 365
 DEFAULT_SYNC_BACKFILL_DAYS = 25
 CACHE_TTL_HOURS = 12.0
+RECENT_EMPTY_DAYS = 14
+RECENT_EMPTY_COOLDOWN_MINUTES = 30.0
 
 STAT_PERIODS: list[tuple[str, int, str]] = [
     ("1d", 1, "當日"),
@@ -123,9 +125,11 @@ def _read_shared_cache(name: str) -> dict[str, Any]:
     with _get_lock(f"shared_{name}"):
         obj = _read_json(path)
         if not obj or not isinstance(obj.get("dates"), dict):
-            return {"dates": {}, "empty_dates": []}
+            return {"dates": {}, "empty_dates": [], "empty_checked_at": {}}
         if not isinstance(obj.get("empty_dates"), list):
             obj["empty_dates"] = []
+        if not isinstance(obj.get("empty_checked_at"), dict):
+            obj["empty_checked_at"] = {}
         return obj
 
 
@@ -133,12 +137,16 @@ def _update_shared_cache(
     name: str,
     new_dates: dict[str, Any],
     empty_dates: list[str] | None = None,
+    recent_empty_dates: list[str] | None = None,
+    clear_empty_dates: list[str] | None = None,
 ) -> dict[str, Any]:
     path = CACHE_DIR / f"{name}.json"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prune_cutoff = (date.today() - timedelta(days=30)).isoformat()
     with _get_lock(f"shared_{name}"):
         obj = _read_json(path)
         if not obj or not isinstance(obj.get("dates"), dict):
-            obj = {"dates": {}, "empty_dates": []}
+            obj = {"dates": {}, "empty_dates": [], "empty_checked_at": {}}
         dmap = obj["dates"]
         for d, val in (new_dates or {}).items():
             if d in dmap and isinstance(dmap[d], dict) and isinstance(val, dict):
@@ -148,13 +156,30 @@ def _update_shared_cache(
             else:
                 dmap[d] = val
         empties = set(obj.get("empty_dates") or [])
+        checked_at = dict(obj.get("empty_checked_at") or {}) if isinstance(obj.get("empty_checked_at"), dict) else {}
+        if clear_empty_dates:
+            for d in clear_empty_dates:
+                empties.discard(d)
+                checked_at.pop(d, None)
+        if recent_empty_dates:
+            for d in recent_empty_dates:
+                if d not in dmap:
+                    empties.discard(d)
+                    checked_at[d] = now_iso
         if empty_dates:
             for d in empty_dates:
                 if d not in dmap:
                     empties.add(d)
+                    checked_at.pop(d, None)
         empties -= set(dmap.keys())
+        checked_at = {
+            d: ts
+            for d, ts in checked_at.items()
+            if d not in dmap and str(d)[:10] >= prune_cutoff
+        }
         obj["empty_dates"] = sorted(empties)
-        obj["updated_at"] = datetime.now(timezone.utc).isoformat()
+        obj["empty_checked_at"] = checked_at
+        obj["updated_at"] = now_iso
         _atomic_write_json(path, obj)
         return obj
 
@@ -644,7 +669,7 @@ def _fetch_fm_sbl_short(symbol: str, start_date: str, end_date: str, token: str)
 
 
 def _twse_get_json(url: str, params: dict[str, str], timeout: float = 12.0) -> dict[str, Any] | None:
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             with httpx.Client(timeout=timeout, headers=_HTTP_HEADERS, verify=False, follow_redirects=True) as client:
                 resp = client.get(url, params=params)
@@ -656,15 +681,17 @@ def _twse_get_json(url: str, params: dict[str, str], timeout: float = 12.0) -> d
                 time.sleep(0.8 * (attempt + 1))
                 continue
         except Exception:
-            time.sleep(0.4)
+            time.sleep(0.5 * (attempt + 1))
     return None
 
 
-def _fetch_one_twt72u(iso_date: str) -> dict[str, Any] | None:
+def _fetch_one_twt72u(iso_date: str) -> tuple[dict[str, Any] | None, str]:
     compact = iso_date.replace("-", "")
     j = _twse_get_json(TWSE_TWT72U_URL, {"response": "json", "date": compact})
-    if not j or j.get("stat") != "OK" or not isinstance(j.get("data"), list):
-        return None
+    if j is None:
+        return None, "error"
+    if j.get("stat") != "OK" or not isinstance(j.get("data"), list):
+        return None, "empty"
     stocks: dict[str, float] = {}
     for row in j["data"]:
         if len(row) < 9:
@@ -675,26 +702,63 @@ def _fetch_one_twt72u(iso_date: str) -> dict[str, Any] | None:
             continue
         if code and re.match(r"^[0-9A-Za-z]{4,6}$", code):
             stocks[code.upper()] = round(bal_shares / 1000.0, 2)
-    return {"stocks": stocks} if stocks else None
+    return ({"stocks": stocks}, "ok") if stocks else (None, "empty")
 
 
-def ensure_twt72u_dates(dates: list[str], max_fetch: int = DEFAULT_SYNC_BACKFILL_DAYS) -> tuple[dict[str, Any], int]:
+def ensure_twt72u_dates(
+    dates: list[str],
+    max_fetch: int = DEFAULT_SYNC_BACKFILL_DAYS,
+    retry_empty: bool = False,
+) -> tuple[dict[str, Any], int]:
     cache = _read_shared_cache("daily_twt72u")
-    have = set(cache["dates"].keys()) | set(cache["empty_dates"])
-    missing = [d for d in sorted(dates, reverse=True) if d not in have]
+    today_d = date.today()
+    recent_cutoff = today_d - timedelta(days=RECENT_EMPTY_DAYS)
+    cooldown_hours = RECENT_EMPTY_COOLDOWN_MINUTES / 60.0
+    have_data = set(cache["dates"].keys())
+    perm_empty = set(cache["empty_dates"])
+    checked_at = cache.get("empty_checked_at") or {}
+
+    missing: list[str] = []
+    for d in sorted(dates, reverse=True):
+        if d in have_data:
+            continue
+        if not retry_empty:
+            if _parse_iso_date(d, today_d) >= recent_cutoff:
+                ts = checked_at.get(d)
+                if ts and _is_fresh(ts, max_age_hours=cooldown_hours):
+                    continue
+            else:
+                if d in perm_empty:
+                    continue
+        missing.append(d)
+
     to_fetch = missing[: max(0, max_fetch)]
     new_dates: dict[str, Any] = {}
-    empties: list[str] = []
+    recent_empties: list[str] = []
+    old_empties: list[str] = []
+    clear_empties: list[str] = []
     for i, d in enumerate(to_fetch):
-        parsed = _fetch_one_twt72u(d)
-        if parsed is not None:
+        parsed, status = _fetch_one_twt72u(d)
+        if status == "ok" and parsed is not None:
             new_dates[d] = parsed
+        elif status == "empty":
+            if _parse_iso_date(d, today_d) >= recent_cutoff:
+                recent_empties.append(d)
+            else:
+                old_empties.append(d)
         else:
-            empties.append(d)
+            if d in perm_empty:
+                clear_empties.append(d)
         if i < len(to_fetch) - 1:
             time.sleep(0.32)
-    if new_dates or empties:
-        cache = _update_shared_cache("daily_twt72u", new_dates, empties)
+    if new_dates or old_empties or recent_empties or clear_empties:
+        cache = _update_shared_cache(
+            "daily_twt72u",
+            new_dates,
+            empty_dates=old_empties,
+            recent_empty_dates=recent_empties,
+            clear_empty_dates=clear_empties,
+        )
     remaining = max(0, len(missing) - len(to_fetch))
     return cache["dates"], remaining
 
@@ -723,6 +787,7 @@ def fetch_chip_dataset(
     token: str = "",
     backfill_days: int = DEFAULT_SYNC_BACKFILL_DAYS,
     force: bool = False,
+    retry_empty_sbl: bool = False,
 ) -> dict[str, Any]:
     symbol = sanitize_symbol(str(etf_row["symbol"]))
     market = str(etf_row.get("market") or "TW").upper()
@@ -848,7 +913,11 @@ def fetch_chip_dataset(
     miss_twt72u = 0
     sbl_map: dict[str, dict[str, Any]] = {}
     if market == "TW" and visible_dates:
-        twt72u_dates, miss_twt72u = ensure_twt72u_dates(visible_dates, max_fetch=backfill_days)
+        twt72u_dates, miss_twt72u = ensure_twt72u_dates(
+            visible_dates,
+            max_fetch=backfill_days,
+            retry_empty=(force or retry_empty_sbl),
+        )
         for d in visible_dates:
             tw_row = twt72u_dates.get(d) or {}
             bal = (tw_row.get("stocks") or {}).get(symbol)

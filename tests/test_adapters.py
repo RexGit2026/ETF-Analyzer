@@ -4,6 +4,7 @@ import io
 import openpyxl
 
 from backend.adapters.base import (
+    canonicalize_holding_key,
     extract_bond_info_from_name,
     normalize_constituent_key,
     parse_date_str,
@@ -39,6 +40,38 @@ def test_constituent_key_normalization():
     k1 = normalize_constituent_key("TW", "BOND", None, None, "US TREASURY N/B", 4.25, "2054-02-15")
     k2 = normalize_constituent_key("US", "BOND", None, None, "US TREASURY N/B", 4.25, "2054-02-15")
     assert k1 == k2 and k1.startswith("BOND:")
+
+    # Exchange-aware normalization for global holdings inside TW/US ETFs
+    assert normalize_constituent_key("TW", "EQUITY", "PLTR US", None, "PALANTIR") == "US:PLTR"
+    assert normalize_constituent_key("TW", "EQUITY", "AVGO.US", None, "BROADCOM") == "US:AVGO"
+    assert normalize_constituent_key("TW", "EQUITY", "BRK/B US", None, "BERKSHIRE") == "US:BRK-B"
+    assert normalize_constituent_key("TW", "EQUITY", "6787 JP", None, "IRISO") == "JP:6787"
+    assert normalize_constituent_key("TW", "EQUITY", "1332 JT", None, "NISSUI") == "JP:1332"
+    assert normalize_constituent_key("TW", "EQUITY", "1332.JP", None, "NISSUI") == "JP:1332"
+    assert normalize_constituent_key("TW", "EQUITY", "581A JP", None, "GO INC") == "JP:581A"
+    assert normalize_constituent_key("TW", "EQUITY", "700.HK", None, "TENCENT") == "HK:0700"
+    assert normalize_constituent_key("TW", "EQUITY", "0700 HK", None, "TENCENT") == "HK:0700"
+    assert normalize_constituent_key("TW", "EQUITY", "000660 KP", None, "SK HYNIX") == "KR:000660"
+    assert normalize_constituent_key("TW", "EQUITY", "000660.KS", None, "SK HYNIX") == "KR:000660"
+    assert normalize_constituent_key("TW", "EQUITY", "000001 CH", None, "PING AN") == "CN:000001"
+    assert normalize_constituent_key("TW", "EQUITY", "000001.CH", None, "PING AN") == "CN:000001"
+    assert normalize_constituent_key("US", "EQUITY", "ABX CN", None, "BARRICK") == "CA:ABX"
+    assert normalize_constituent_key("US", "EQUITY", "AAK SS", None, "AAK AB") == "SE:AAK"
+    assert normalize_constituent_key("TW", "EQUITY", "2330", None, "台積電") == "TW:2330"
+
+    # Canonicalization of legacy mismatched keys stored in SQLite
+    assert canonicalize_holding_key("TW:PLTR US", "PLTR US", "EQUITY") == "US:PLTR"
+    assert canonicalize_holding_key("US:NVDA-US", "NVDA.US", "EQUITY") == "US:NVDA"
+    assert canonicalize_holding_key("US:NVDA-US", None, "EQUITY") == "US:NVDA"
+    assert canonicalize_holding_key("TW:581A JP", "581A JP", "EQUITY") == "JP:581A"
+    assert canonicalize_holding_key("TW:6787", "6787 JP", "EQUITY") == "JP:6787"
+    assert canonicalize_holding_key("US:1332-JP", None, "EQUITY") == "JP:1332"
+    assert canonicalize_holding_key("US:700-HK", None, "EQUITY") == "HK:0700"
+    assert canonicalize_holding_key("US:000001-CH", None, "EQUITY") == "CN:000001"
+    assert canonicalize_holding_key("US:000660-KS", None, "EQUITY") == "KR:000660"
+    assert canonicalize_holding_key("US:600519-SS", "600519.SS", "EQUITY") == "CN:600519"
+    assert canonicalize_holding_key("BOND:US912810TT51", None, "BOND") == "BOND:US912810TT51"
+    assert canonicalize_holding_key("CASH:CASH", "CASH", "CASH") == "CASH:CASH"
 
 
 def test_bond_info_extraction():

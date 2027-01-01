@@ -14,6 +14,8 @@ from backend.adapters.base import (
     HoldingRecord,
     SnapshotResult,
     default_headers,
+    extract_bond_info_from_name,
+    normalize_constituent_key,
     parse_date_str,
     parse_number,
 )
@@ -100,7 +102,7 @@ class EzMoneyAdapter(BaseHoldingAdapter):
                         weight = mv / aum_native * 100.0
                     holdings.append(
                         HoldingRecord(
-                            constituent_key=f"TW:{code}" if code else f"TW:{name}",
+                            constituent_key=normalize_constituent_key("TW", "EQUITY", code or None, None, name),
                             holding_type="EQUITY",
                             name=name,
                             weight_pct=round(weight or 0.0, 4),
@@ -151,7 +153,6 @@ class EzMoneyAdapter(BaseHoldingAdapter):
                     weight = parse_number(d.get("NavRate"))
                     if weight is None and mv is not None and aum_native:
                         weight = mv / aum_native * 100.0
-                    from backend.adapters.base import extract_bond_info_from_name, normalize_constituent_key
                     coupon, maturity = extract_bond_info_from_name(name)
                     isin = code if len(code) >= 8 else None
                     ckey = normalize_constituent_key("TW", "BOND", None, isin, name, coupon, maturity)

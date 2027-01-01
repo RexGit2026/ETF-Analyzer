@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-22T21:34:23+08:00",
+  "updated_at": "2027-01-01T12:08:56+08:00",
   "groups": [
     {
       "id": "tw_core",
@@ -157,6 +157,174 @@
           "name": "主動群益核心50",
           "category": "主動台股",
           "note": ""
+        },
+        {
+          "symbol": "00400A",
+          "market": "TW",
+          "name": "主動國泰動能高息(基金之配息來源可能為收益平準金且並無保證收益及配息)",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00401A",
+          "market": "TW",
+          "name": "主動摩根台灣鑫收",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00402A",
+          "market": "TW",
+          "name": "主動安聯美國科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00404A",
+          "market": "TW",
+          "name": "主動聯博動能50",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00405A",
+          "market": "TW",
+          "name": "主動富邦台灣龍耀",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00407A",
+          "market": "TW",
+          "name": "主動凱基台灣",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00408A",
+          "market": "TW",
+          "name": "主動第一金優股息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00411A",
+          "market": "TW",
+          "name": "主動統一前沿科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00410A",
+          "market": "TW",
+          "name": "主動永豐科技趨勢",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00983A",
+          "market": "TW",
+          "name": "主動中信ARK創新",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00985A",
+          "market": "TW",
+          "name": "主動野村台灣50",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00986A",
+          "market": "TW",
+          "name": "台新全球龍頭成長主動式ETF基金",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00987A",
+          "market": "TW",
+          "name": "台新台灣優勢成長主動式ETF基金",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00989A",
+          "market": "TW",
+          "name": "主動摩根美國科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00990A",
+          "market": "TW",
+          "name": "主動元大AI新經濟",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00991A",
+          "market": "TW",
+          "name": "主動復華未來50",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00994A",
+          "market": "TW",
+          "name": "主動第一金台股優",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00995A",
+          "market": "TW",
+          "name": "主動中信台灣卓越",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00996A",
+          "market": "TW",
+          "name": "兆豐主動台灣豐收",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00998A",
+          "market": "TW",
+          "name": "主動復華金融股息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00999A",
+          "market": "TW",
+          "name": "主動野村臺灣高息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00412A",
+          "market": "TW",
+          "name": "主動安聯亞半導體",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00413A",
+          "market": "TW",
+          "name": "主動玉山關鍵科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00416A",
+          "market": "TW",
+          "name": "台新臺灣中小主動式ETF基金",
+          "category": "股票型",
+          "note": ""
         }
       ]
     },
@@ -292,7 +460,7 @@
     },
     {
       "id": "my_custom",
-      "name": "我的自選名單",
+      "name": "台股被動 ETF",
       "market": "MIX",
       "description": "自由編輯、搬移與備註的個人追蹤群組",
       "is_preset": false,
@@ -305,24 +473,138 @@
           "note": ""
         },
         {
-          "symbol": "00981A",
+          "symbol": "0051",
           "market": "TW",
-          "name": "主動統一台股增長",
-          "category": "主動台股",
+          "name": "元大中型100",
+          "category": "股票型",
           "note": ""
         },
         {
-          "symbol": "QQQ",
-          "market": "US",
-          "name": "Invesco QQQ Trust",
-          "category": "科技成長",
+          "symbol": "0052",
+          "market": "TW",
+          "name": "富邦科技",
+          "category": "股票型",
           "note": ""
         },
         {
-          "symbol": "TLT",
-          "market": "US",
-          "name": "iShares 20+ Year Treasury Bond ETF",
-          "category": "長天期美債",
+          "symbol": "00881",
+          "market": "TW",
+          "name": "國泰台灣科技龍頭",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00894",
+          "market": "TW",
+          "name": "中信小資高價30",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00733",
+          "market": "TW",
+          "name": "富邦臺灣中小",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "006208",
+          "market": "TW",
+          "name": "富邦台50",
+          "category": "股票型",
+          "note": ""
+        }
+      ]
+    },
+    {
+      "id": "custom_1798776407854",
+      "name": "台股高股息",
+      "market": "TW",
+      "description": "由重疊度頁面快速建立",
+      "is_preset": false,
+      "items": [
+        {
+          "symbol": "0056",
+          "market": "TW",
+          "name": "元大高股息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00878",
+          "market": "TW",
+          "name": "國泰永續高股息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00919",
+          "market": "TW",
+          "name": "群益台灣精選高息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00929",
+          "market": "TW",
+          "name": "復華台灣科技優息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00918",
+          "market": "TW",
+          "name": "大華優利高填息30(本基金並無保證收益及配息且配息來源可能為收益平準金)",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00713",
+          "market": "TW",
+          "name": "元大台灣高息低波",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00940",
+          "market": "TW",
+          "name": "元大台灣價值高息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00934",
+          "market": "TW",
+          "name": "中信成長高股息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00915",
+          "market": "TW",
+          "name": "凱基優選高股息30",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00930",
+          "market": "TW",
+          "name": "永豐ESG低碳高息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00730",
+          "market": "TW",
+          "name": "富邦臺灣優質高息",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00731",
+          "market": "TW",
+          "name": "復華富時高息低波",
+          "category": "股票型",
           "note": ""
         }
       ]
