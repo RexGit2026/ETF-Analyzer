@@ -3,8 +3,8 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
-from collections import defaultdict
-from datetime import datetime, timedelta
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from backend.adapters.base import canonicalize_holding_key
@@ -518,25 +518,90 @@ def compute_aum_flow_leaderboard(
     market: str = "ALL",
     lookback_days: int = 30,
 ) -> dict[str, Any]:
-    cutoff = (datetime.now().date() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     sql = "SELECT * FROM etfs WHERE is_active = 1"
     params: list[Any] = []
     if market in ("TW", "US"):
         sql += " AND market = ?"
         params.append(market)
     etfs = conn.execute(sql, params).fetchall()
+    etf_by_id = {int(e["id"]): e for e in etfs}
+    if not etf_by_id:
+        return {
+            "market": market,
+            "lookback_days": lookback_days,
+            "total_tracked": 0,
+            "date_range": {"from_date": None, "to_date": None},
+            "inflows": [],
+            "outflows": [],
+            "all_items": [],
+        }
+
+    # Preload valid metric dates per active ETF in one query
+    m_sql = """
+        SELECT m.etf_id, m.as_of_date, m.nav, m.market_price, m.shares_outstanding, m.aum_native
+        FROM etf_daily_metrics m
+        INNER JOIN etfs e ON e.id = m.etf_id
+        WHERE e.is_active = 1
+    """
+    m_params: list[Any] = []
+    if market in ("TW", "US"):
+        m_sql += " AND e.market = ?"
+        m_params.append(market)
+    m_sql += " ORDER BY m.etf_id ASC, m.as_of_date ASC"
+
+    valid_dates_by_etf: dict[int, list[str]] = defaultdict(list)
+    for mr in conn.execute(m_sql, m_params).fetchall():
+        nav = _safe_float(mr["nav"])
+        if nav is None:
+            nav = _safe_float(mr["market_price"])
+        shares = _safe_float(mr["shares_outstanding"])
+        aum = _safe_float(mr["aum_native"])
+        if aum is None and nav is not None and shares is not None:
+            aum = nav * shares
+        elif nav is None and aum is not None and shares is not None and shares > 0:
+            nav = aum / shares
+        elif shares is None and aum is not None and nav is not None and nav > 0:
+            shares = aum / nav
+        if aum is not None and aum > 0 and shares is not None and nav is not None:
+            valid_dates_by_etf[int(mr["etf_id"])].append(str(mr["as_of_date"]))
+
+    eligible = {eid: dts for eid, dts in valid_dates_by_etf.items() if len(dts) >= 2 and eid in etf_by_id}
+    if not eligible:
+        return {
+            "market": market,
+            "lookback_days": lookback_days,
+            "total_tracked": 0,
+            "date_range": {"from_date": None, "to_date": None},
+            "inflows": [],
+            "outflows": [],
+            "all_items": [],
+        }
+
+    ref_latest = date.fromisoformat(max(dts[-1] for dts in eligible.values()))
+    cutoff = (ref_latest - timedelta(days=lookback_days)).isoformat()
 
     items: list[dict[str, Any]] = []
-    for e in etfs:
-        res = compute_aum_attribution(conn, int(e["id"]), from_date=cutoff)
-        if not res["has_data"] or not res["summary"]:
-            # Fallback to full available history if lookback window only has 1 point
-            res = compute_aum_attribution(conn, int(e["id"]))
+    for eid, dts in eligible.items():
+        e = etf_by_id[eid]
+        if lookback_days <= 10:
+            end_dt = dts[-1]
+            end_d = date.fromisoformat(end_dt)
+            if (ref_latest - end_d).days > 7:
+                continue
+            start_idx = max(0, len(dts) - 1 - lookback_days)
+            start_dt = dts[start_idx]
+            max_span = lookback_days * 2 + 6
+            if (end_d - date.fromisoformat(start_dt)).days > max_span:
+                continue
+            res = compute_aum_attribution(conn, eid, from_date=start_dt, to_date=end_dt)
+        else:
+            res = compute_aum_attribution(conn, eid, from_date=cutoff)
+
         if res["has_data"] and res["summary"]:
             s = res["summary"]
             items.append(
                 {
-                    "etf_id": int(e["id"]),
+                    "etf_id": eid,
                     "symbol": e["symbol"],
                     "name": e["name"],
                     "market": e["market"],
@@ -548,15 +613,18 @@ def compute_aum_flow_leaderboard(
 
     inflows = sorted([i for i in items if i["flow_contrib_twd"] > 0], key=lambda x: x["flow_contrib_twd"], reverse=True)
     outflows = sorted([i for i in items if i["flow_contrib_twd"] < 0], key=lambda x: x["flow_contrib_twd"])
-    from_dates = [i["from_date"] for i in items if i.get("from_date")]
-    to_dates = [i["to_date"] for i in items if i.get("to_date")]
+    pair_counts = Counter((i["from_date"], i["to_date"]) for i in items if i.get("from_date") and i.get("to_date"))
+    if pair_counts:
+        modal_from, modal_to = pair_counts.most_common(1)[0][0]
+    else:
+        modal_from, modal_to = None, None
     return {
         "market": market,
         "lookback_days": lookback_days,
         "total_tracked": len(items),
         "date_range": {
-            "from_date": min(from_dates) if from_dates else None,
-            "to_date": max(to_dates) if to_dates else None,
+            "from_date": modal_from,
+            "to_date": modal_to,
         },
         "inflows": inflows[:15],
         "outflows": outflows[:15],

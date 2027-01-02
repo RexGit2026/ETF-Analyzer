@@ -209,3 +209,42 @@ def test_overlap_and_lookthrough_canonicalize_legacy_exchange_keys(tmp_db):
         assert by_k["US:PLTR"] == pytest.approx(37.5)
         assert by_k["JP:581A"] == pytest.approx(25.0)
         assert by_k["TW:2330"] == pytest.approx(37.5)
+
+
+def test_leaderboard_short_trading_day_window_no_full_history_fallback(tmp_db):
+    with db_session(tmp_db) as conn:
+        id_tw = _id(conn, "0050")
+        id_monthly = _id(conn, "TLT")
+        # Daily TW ETF across 2026-12-21 ~ 2026-12-31 (cumulative +1000 units, last 1d +50 units)
+        daily_rows = [
+            ("2026-12-21", 10.0, 1000.0),
+            ("2026-12-24", 10.0, 1300.0),
+            ("2026-12-28", 10.0, 1600.0),
+            ("2026-12-30", 10.0, 1950.0),
+            ("2026-12-31", 10.0, 2000.0),
+        ]
+        for dt, nav, sh in daily_rows:
+            upsert_etf_metric(conn, id_tw, EtfMetricRecord(as_of_date=dt, nav=nav, shares_outstanding=sh, aum_native=nav * sh, currency="TWD", source="test"))
+        # Monthly-only US ETF (31-day span between latest two observations)
+        for dt, nav, sh in [("2026-11-30", 100.0, 1000.0), ("2026-12-31", 100.0, 1500.0)]:
+            upsert_etf_metric(conn, id_monthly, EtfMetricRecord(as_of_date=dt, nav=nav, shares_outstanding=sh, aum_native=nav * sh, currency="USD", source="test"))
+
+        lb1 = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=1)
+        assert lb1["date_range"] == {"from_date": "2026-12-30", "to_date": "2026-12-31"}
+        syms1 = [x["symbol"] for x in lb1["all_items"]]
+        assert "0050" in syms1
+        assert "TLT" not in syms1  # span guard excludes monthly-only ETF from 1d board
+        row_0050 = next(x for x in lb1["all_items"] if x["symbol"] == "0050")
+        assert row_0050["flow_contrib_native"] == pytest.approx(500.0)  # +50 * 10, NOT +10000
+
+        lb3 = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=3)
+        row_0050_3d = next(x for x in lb3["all_items"] if x["symbol"] == "0050")
+        # 3 trading steps back from 2026-12-31 (idx 4) -> idx 1 (2026-12-24, 1300 -> 2000 = +700 * 10)
+        assert row_0050_3d["from_date"] == "2026-12-24"
+        assert row_0050_3d["to_date"] == "2026-12-31"
+        assert row_0050_3d["flow_contrib_native"] == pytest.approx(7000.0)
+
+        lb60 = compute_aum_flow_leaderboard(conn, market="ALL", lookback_days=60)
+        syms60 = [x["symbol"] for x in lb60["all_items"]]
+        assert "0050" in syms60
+        assert "TLT" in syms60

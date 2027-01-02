@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2027-01-01T12:08:56+08:00",
+  "updated_at": "2027-01-02T08:58:36+08:00",
   "groups": [
     {
       "id": "tw_core",
@@ -604,6 +604,78 @@
           "symbol": "00731",
           "market": "TW",
           "name": "復華富時高息低波",
+          "category": "股票型",
+          "note": ""
+        }
+      ]
+    },
+    {
+      "id": "custom_1798848688708",
+      "name": "台股 EFT 全球",
+      "market": "MIX",
+      "description": "自訂追蹤 ETF 0066",
+      "is_preset": false,
+      "items": [
+        {
+          "symbol": "00402A",
+          "market": "TW",
+          "name": "主動安聯美國科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00411A",
+          "market": "TW",
+          "name": "主動統一前沿科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00757",
+          "market": "TW",
+          "name": "統一FANG+",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00983A",
+          "market": "TW",
+          "name": "主動中信ARK創新",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00986A",
+          "market": "TW",
+          "name": "台新全球龍頭成長主動式ETF基金",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00988A",
+          "market": "TW",
+          "name": "主動統一全球創新",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00989A",
+          "market": "TW",
+          "name": "主動摩根美國科技",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00990A",
+          "market": "TW",
+          "name": "主動元大AI新經濟",
+          "category": "股票型",
+          "note": ""
+        },
+        {
+          "symbol": "00662",
+          "market": "TW",
+          "name": "富邦NASDAQ",
           "category": "股票型",
           "note": ""
         }
